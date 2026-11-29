@@ -2,6 +2,10 @@
 # Usage: curl -fsSL https://raw.githubusercontent.com/dortort/dgossgen/main/install.sh | sh
 set -e
 
+# Everything runs inside main() so that a truncated download (common when
+# piping `curl ... | sh`) cannot execute a partial prefix of the script:
+# nothing happens until the final `main "$@"` line has been received.
+main() {
 REPO="dortort/dgossgen"
 BINARY="dgossgen"
 INSTALL_DIR="${INSTALL_DIR:-/usr/local/bin}"
@@ -97,4 +101,7 @@ else
 fi
 
 echo "Installed ${BINARY} to ${INSTALL_DIR}/${BINARY}"
-${INSTALL_DIR}/${BINARY} --version
+"${INSTALL_DIR}/${BINARY}" --version
+}
+
+main "$@"
