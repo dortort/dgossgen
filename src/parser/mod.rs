@@ -38,17 +38,65 @@ pub fn parse_dockerfile(path: &Path) -> Result<Dockerfile> {
 
 /// Parse Dockerfile content string into a structured Dockerfile.
 pub fn parse_dockerfile_content(content: &str) -> Result<Dockerfile> {
-    let raw_instructions = parse_raw_instructions(content)?;
+    let escape = parse_escape_directive(content);
+    let raw_instructions = parse_raw_instructions(content, escape)?;
     let (global_args, stages) = build_stages(raw_instructions)?;
     Ok(Dockerfile {
         global_args,
         stages,
+        escape,
     })
 }
 
-/// Merge continuation lines (trailing backslash) into single logical lines,
-/// tracking the original source line number for each instruction.
-fn merge_continuation_lines(content: &str) -> Vec<(usize, String)> {
+/// The parser directives BuildKit recognizes. A leading comment is only treated
+/// as a directive while it names one of these; the first comment that does not
+/// (or any blank line or instruction) ends the directive block, after which
+/// `# escape=` is just a comment.
+const KNOWN_DIRECTIVES: &[&str] = &["syntax", "escape", "check"];
+
+/// Determine the active escape character from the leading parser-directive block.
+///
+/// Docker honors `# escape=\` (the default) or `` # escape=` `` only when it
+/// appears at the very top of the file, before any instruction, blank line, or
+/// non-directive comment. Returns `\` when no (valid) directive is present.
+fn parse_escape_directive(content: &str) -> char {
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        // A blank line or an instruction ends the directive block.
+        let Some(rest) = line.strip_prefix('#') else {
+            break;
+        };
+        // Directives are `name=value`; a bare comment ends the block.
+        let Some((name, value)) = rest.split_once('=') else {
+            break;
+        };
+        let name = name.trim();
+        // Only recognized directive names keep the block open; anything else is
+        // a regular comment and stops directive scanning (matching BuildKit,
+        // which treats an unknown directive as a comment).
+        if !KNOWN_DIRECTIVES
+            .iter()
+            .any(|d| name.eq_ignore_ascii_case(d))
+        {
+            break;
+        }
+        if name.eq_ignore_ascii_case("escape") {
+            // The escape value is a single character. A backtick selects the
+            // Windows escape; anything else (including an invalid value Docker
+            // would reject) leaves the default backslash.
+            return match value.trim().chars().next() {
+                Some('`') => '`',
+                _ => '\\',
+            };
+        }
+    }
+    '\\'
+}
+
+/// Merge continuation lines (a trailing escape character) into single logical
+/// lines, tracking the original source line number for each instruction. The
+/// escape character is `\` by default or `` ` `` under a `# escape=` directive.
+fn merge_continuation_lines(content: &str, escape: char) -> Vec<(usize, String)> {
     // Indexed over physical lines so that once a logical line is finalized we can
     // look ahead and consume any BuildKit heredoc body it opens.
     let lines: Vec<&str> = content.lines().collect();
@@ -80,13 +128,13 @@ fn merge_continuation_lines(content: &str) -> Vec<(usize, String)> {
             current_line.clear();
         }
 
-        if let Some(without_backslash) = trimmed.strip_suffix('\\') {
-            // Remove the backslash and accumulate
+        if let Some(without_escape) = trimmed.strip_suffix(escape) {
+            // Remove the escape character and accumulate
             if in_continuation {
                 current_line.push(' ');
-                current_line.push_str(without_backslash.trim());
+                current_line.push_str(without_escape.trim());
             } else {
-                current_line.push_str(without_backslash);
+                current_line.push_str(without_escape);
             }
             in_continuation = true;
         } else {
@@ -840,8 +888,8 @@ fn body_has_non_shell_shebang(body: &[&str]) -> bool {
 }
 
 /// Parse raw instructions from merged lines.
-fn parse_raw_instructions(content: &str) -> Result<Vec<RawInstruction>> {
-    let merged = merge_continuation_lines(content);
+fn parse_raw_instructions(content: &str, escape: char) -> Result<Vec<RawInstruction>> {
+    let merged = merge_continuation_lines(content, escape);
     let mut instructions = Vec::new();
 
     for (line_num, line) in merged {
@@ -859,7 +907,7 @@ fn parse_raw_instructions(content: &str) -> Result<Vec<RawInstruction>> {
         let instruction = match keyword.as_str() {
             "FROM" => parse_from(&args, line_num)?,
             "ARG" => parse_arg(&args, line_num),
-            "ENV" => parse_env(&args, line_num),
+            "ENV" => parse_env(&args, line_num, escape),
             "WORKDIR" => RawInstruction {
                 line_number: line_num,
                 instruction: Instruction::Workdir(args.clone()),
@@ -956,7 +1004,7 @@ fn parse_arg(args: &str, line_num: usize) -> RawInstruction {
     }
 }
 
-fn parse_env(args: &str, line_num: usize) -> RawInstruction {
+fn parse_env(args: &str, line_num: usize, escape: char) -> RawInstruction {
     let mut pairs = Vec::new();
 
     // ENV supports two forms:
@@ -982,7 +1030,7 @@ fn parse_env(args: &str, line_num: usize) -> RawInstruction {
             };
             let key = remaining[..eq_pos].trim().to_string();
             let after_eq = &remaining[eq_pos + 1..];
-            let (value, rest) = parse_env_value(after_eq);
+            let (value, rest) = parse_env_value(after_eq, escape);
             pairs.push((key, value));
             remaining = rest;
         }
@@ -1008,37 +1056,40 @@ fn parse_env(args: &str, line_num: usize) -> RawInstruction {
 ///
 /// Handles three cases and returns the decoded value plus the unconsumed
 /// remainder (which holds any further `KEY=VALUE` pairs):
-///   - double-quoted, honoring backslash escapes (`"say \"hi\""` → `say "hi"`)
+///   - double-quoted, honoring the escape char (`"say \"hi\""` → `say "hi"`)
 ///   - single-quoted, taken literally (`'a b'` → `a b`)
-///   - unquoted, where `\` escapes the next char and an unescaped whitespace
-///     ends the value (`Rex\ The\ Dog` → `Rex The Dog`)
-fn parse_env_value(after_eq: &str) -> (String, &str) {
+///   - unquoted, where the escape char escapes the next char and an unescaped
+///     whitespace ends the value (`Rex\ The\ Dog` → `Rex The Dog`)
+///
+/// The escape character is `\` by default or `` ` `` under a `# escape=`
+/// directive; under a backtick escape a literal backslash is just a backslash.
+fn parse_env_value(after_eq: &str, escape: char) -> (String, &str) {
     if let Some(stripped) = after_eq.strip_prefix('"') {
         let mut val = String::new();
         let mut chars = stripped.char_indices();
         while let Some((i, c)) = chars.next() {
-            match c {
-                '\\' => {
-                    // Inside double quotes, a backslash escapes only `"`, `\`
-                    // and `$` (matching Docker/BuildKit); before any other
-                    // character it is a literal backslash, so a value such as
-                    // `"\d+\w"` is preserved rather than mangled to `d+w`.
-                    // An escaped `$` becomes a marker so later variable
-                    // resolution keeps it literal instead of expanding it.
-                    match chars.clone().next() {
-                        Some((_, '$')) => {
-                            val.push(ESCAPED_DOLLAR);
-                            chars.next();
-                        }
-                        Some((_, next)) if matches!(next, '"' | '\\') => {
-                            val.push(next);
-                            chars.next();
-                        }
-                        _ => val.push('\\'),
+            if c == escape {
+                // Inside double quotes, the escape char escapes only `"`, the
+                // escape char itself, and `$` (matching Docker/BuildKit);
+                // before any other character it is a literal, so a value such
+                // as `"\d+\w"` is preserved rather than mangled to `d+w`. An
+                // escaped `$` becomes a marker so later variable resolution
+                // keeps it literal instead of expanding it.
+                match chars.clone().next() {
+                    Some((_, '$')) => {
+                        val.push(ESCAPED_DOLLAR);
+                        chars.next();
                     }
+                    Some((_, next)) if next == '"' || next == escape => {
+                        val.push(next);
+                        chars.next();
+                    }
+                    _ => val.push(escape),
                 }
-                '"' => return (val, &stripped[i + 1..]),
-                _ => val.push(c),
+            } else if c == '"' {
+                return (val, &stripped[i + 1..]);
+            } else {
+                val.push(c);
             }
         }
         // Unterminated quote: take the rest as the value.
@@ -1049,19 +1100,19 @@ fn parse_env_value(after_eq: &str) -> (String, &str) {
             None => (stripped.to_string(), ""),
         }
     } else {
-        // Unquoted: a backslash escapes the following character (so the
+        // Unquoted: the escape char escapes the following character (so the
         // documented `ENV MY_DOG=Rex\ The\ Dog` idiom keeps its spaces); the
         // value ends at the first *unescaped* whitespace.
         let mut val = String::new();
         let mut chars = after_eq.char_indices();
         while let Some((i, c)) = chars.next() {
-            if c == '\\' {
+            if c == escape {
                 if let Some((_, next)) = chars.next() {
                     // An escaped `$` becomes a marker so later variable
                     // resolution keeps it literal instead of expanding it.
                     val.push(if next == '$' { ESCAPED_DOLLAR } else { next });
                 }
-                // A trailing backslash with nothing after it is dropped.
+                // A trailing escape char with nothing after it is dropped.
             } else if c.is_whitespace() {
                 return (val, &after_eq[i..]);
             } else {
