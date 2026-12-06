@@ -3,6 +3,9 @@
 pub struct Dockerfile {
     pub global_args: Vec<ArgInstruction>,
     pub stages: Vec<Stage>,
+    /// The active escape character, `\` by default or `` ` `` when the leading
+    /// `# escape=` parser directive selects it (common for Windows Dockerfiles).
+    pub escape: char,
 }
 
 impl Dockerfile {
