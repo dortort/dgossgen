@@ -38,6 +38,10 @@ pub fn parse_dockerfile(path: &Path) -> Result<Dockerfile> {
 
 /// Parse Dockerfile content string into a structured Dockerfile.
 pub fn parse_dockerfile_content(content: &str) -> Result<Dockerfile> {
+    // Strip a leading UTF-8 BOM, which Windows editors commonly prepend. Left in
+    // place it would hide a leading `# escape=` directive (and corrupt the first
+    // instruction), so a byte-order mark must not change how the file parses.
+    let content = content.strip_prefix('\u{FEFF}').unwrap_or(content);
     let escape = parse_escape_directive(content);
     let raw_instructions = parse_raw_instructions(content, escape)?;
     let (global_args, stages) = build_stages(raw_instructions)?;
@@ -1787,6 +1791,23 @@ ENV OLD_STYLE value
             .instructions
             .iter()
             .all(|i| !matches!(i.instruction, Instruction::Expose(_))));
+    }
+
+    #[test]
+    fn test_leading_bom_does_not_hide_escape_directive_or_first_instruction() {
+        // A UTF-8 BOM (common from Windows editors) must be stripped so the
+        // leading `# escape=`` directive is still honored and the FROM line
+        // still parses.
+        let content = "\u{FEFF}# escape=`\nFROM alpine\nWORKDIR C:\\app\\\nEXPOSE 80\n";
+        let df = parse_dockerfile_content(content).unwrap();
+        assert_eq!(df.escape, '`');
+        assert_eq!(df.stages.len(), 1);
+        assert_eq!(df.stages[0].image, "alpine");
+        assert_eq!(first_workdir(content).as_deref(), Some("C:\\app\\"));
+        assert!(df.stages[0]
+            .instructions
+            .iter()
+            .any(|i| matches!(i.instruction, Instruction::Expose(_))));
     }
 
     #[test]
