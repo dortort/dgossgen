@@ -876,3 +876,42 @@ fn test_output_is_parseable_yaml() {
     let parsed: Result<serde_json::Value, _> = serde_saphyr::from_str(&output.goss_yml);
     assert!(parsed.is_ok(), "generated goss.yml should be valid YAML");
 }
+
+// --- Windows `# escape=` directive (issue #57) ---
+
+#[test]
+fn test_windows_escape_directive_fixture() {
+    // A backtick-escaped Windows Dockerfile: trailing backslashes are literal
+    // path separators, not line continuations, so each instruction is parsed
+    // independently and EXPOSE is not swallowed into the WORKDIR argument.
+    let df = parser::parse_dockerfile(&fixture_path("windows_escape.Dockerfile")).unwrap();
+    assert_eq!(df.escape, '`');
+
+    let contract = extractor::extract_contract(&df, None, &[], &PolicyConfig::default());
+    assert!(
+        contract.exposed_ports.iter().any(|p| p.port == 8080),
+        "EXPOSE 8080 should survive as its own instruction, got: {:?}",
+        contract.exposed_ports
+    );
+
+    // No assertion path should carry text folded from a following instruction.
+    let bad: Vec<_> = contract
+        .assertions
+        .iter()
+        .filter_map(|a| match &a.kind {
+            AssertionKind::FileExists { path, .. } => {
+                (path.contains("EXPOSE") || path.contains("COPY")).then(|| path.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(
+        bad.is_empty(),
+        "instruction text leaked into a path: {bad:?}"
+    );
+
+    // The generated YAML is still valid.
+    let output = generator::generate(&contract, Profile::Standard, &PolicyConfig::default(), None);
+    let parsed: Result<serde_json::Value, _> = serde_saphyr::from_str(&output.goss_yml);
+    assert!(parsed.is_ok(), "generated goss.yml should be valid YAML");
+}

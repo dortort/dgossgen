@@ -767,6 +767,29 @@ CMD ["node", "server.js"]
     }
 
     #[test]
+    fn test_backtick_escape_does_not_swallow_following_instruction() {
+        // Regression for #57: under a `# escape=`` directive a trailing
+        // backslash in `WORKDIR C:\app\` is literal, so EXPOSE is not folded
+        // into the WORKDIR argument (which produced a junk directory assertion
+        // like `/C:\app EXPOSE 80 `). The EXPOSE port is extracted cleanly.
+        let content =
+            "# escape=`\nFROM mcr.microsoft.com/windows/servercore\nWORKDIR C:\\app\\\nEXPOSE 80\n";
+        let df = parse_dockerfile_content(content).unwrap();
+        let contract = extract_contract(&df, None, &[], &PolicyConfig::default());
+
+        assert!(
+            contract.exposed_ports.iter().any(|p| p.port == 80),
+            "EXPOSE 80 should be extracted, got: {:?}",
+            contract.exposed_ports
+        );
+        assert!(
+            !dir_paths(&contract).iter().any(|p| p.contains("EXPOSE")),
+            "no directory assertion should contain the swallowed EXPOSE text: {:?}",
+            dir_paths(&contract)
+        );
+    }
+
+    #[test]
     fn test_workdir_escaped_dollar_is_literal_path() {
         // Regression for #46: an escaped `$` must not be read as an undefined reference.
         let content = "FROM alpine\nWORKDIR /opt/\\$HOME\n";

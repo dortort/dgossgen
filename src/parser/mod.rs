@@ -1695,6 +1695,112 @@ ENV OLD_STYLE value
         assert_eq!(envs, vec![vec![("KEY".to_string(), "a b".to_string())]]);
     }
 
+    // --- `# escape=` parser directive (issue #57) ---
+
+    #[test]
+    fn test_escape_directive_defaults_to_backslash() {
+        assert_eq!(parse_escape_directive("FROM alpine\nWORKDIR /app\n"), '\\');
+        // A leading `# syntax=` directive does not change the escape character.
+        assert_eq!(
+            parse_escape_directive("# syntax=docker/dockerfile:1\nFROM alpine\n"),
+            '\\'
+        );
+    }
+
+    #[test]
+    fn test_escape_directive_backtick_detected() {
+        assert_eq!(parse_escape_directive("# escape=`\nFROM alpine\n"), '`');
+        // Whitespace and case around the directive are tolerated, and a later
+        // `syntax` directive in the same block does not reset it.
+        assert_eq!(
+            parse_escape_directive("#  ESCAPE = `\n# syntax=docker/dockerfile:1\nFROM alpine\n"),
+            '`'
+        );
+        // An explicit backslash directive keeps the default.
+        assert_eq!(parse_escape_directive("# escape=\\\nFROM alpine\n"), '\\');
+    }
+
+    #[test]
+    fn test_escape_directive_only_honored_at_top() {
+        // A blank line, an instruction, or a non-directive comment ends the
+        // directive block, after which `# escape=` is just a comment.
+        assert_eq!(parse_escape_directive("\n# escape=`\nFROM alpine\n"), '\\');
+        assert_eq!(parse_escape_directive("FROM alpine\n# escape=`\n"), '\\');
+        assert_eq!(
+            parse_escape_directive("# a normal comment\n# escape=`\nFROM alpine\n"),
+            '\\'
+        );
+    }
+
+    /// The raw argument of the first `WORKDIR` in the first stage.
+    fn first_workdir(content: &str) -> Option<String> {
+        let df = parse_dockerfile_content(content).unwrap();
+        df.stages[0]
+            .instructions
+            .iter()
+            .find_map(|i| match &i.instruction {
+                Instruction::Workdir(dir) => Some(dir.clone()),
+                _ => None,
+            })
+    }
+
+    #[test]
+    fn test_backtick_escape_trailing_backslash_is_not_a_continuation() {
+        // The bug from #57: under a backtick escape, `WORKDIR C:\app\` must not
+        // continue onto `EXPOSE 80` (which would swallow it into the WORKDIR).
+        let content =
+            "# escape=`\nFROM mcr.microsoft.com/windows/servercore\nWORKDIR C:\\app\\\nEXPOSE 80\n";
+        let df = parse_dockerfile_content(content).unwrap();
+        assert_eq!(df.escape, '`');
+        assert_eq!(first_workdir(content).as_deref(), Some("C:\\app\\"));
+        // EXPOSE survives as its own instruction rather than being absorbed.
+        assert!(df.stages[0]
+            .instructions
+            .iter()
+            .any(|i| matches!(i.instruction, Instruction::Expose(_))));
+    }
+
+    #[test]
+    fn test_backtick_escape_continues_on_backtick() {
+        let content = "# escape=`\nFROM alpine\nRUN echo one `\n    && echo two\nEXPOSE 80\n";
+        let df = parse_dockerfile_content(content).unwrap();
+        let runs: Vec<String> = df.stages[0]
+            .instructions
+            .iter()
+            .filter_map(|i| match &i.instruction {
+                Instruction::Run(cmd) => Some(cmd.to_string_lossy()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(runs.len(), 1);
+        assert!(runs[0].contains("echo one") && runs[0].contains("echo two"));
+    }
+
+    #[test]
+    fn test_backtick_escape_default_backslash_still_continues() {
+        // Sanity: without the directive, a trailing backslash still continues.
+        let content = "FROM alpine\nWORKDIR /app\\\nEXPOSE 80\n";
+        let df = parse_dockerfile_content(content).unwrap();
+        assert_eq!(df.escape, '\\');
+        // The backslash joins the two lines, so WORKDIR swallows EXPOSE.
+        assert!(df.stages[0]
+            .instructions
+            .iter()
+            .all(|i| !matches!(i.instruction, Instruction::Expose(_))));
+    }
+
+    #[test]
+    fn test_env_under_backtick_escape_keeps_backslash_literal() {
+        // Under a backtick escape, a backslash in an ENV value is an ordinary
+        // character, while a backtick escapes `$` into the literal-dollar marker.
+        let envs = env_pairs("# escape=`\nFROM alpine\nENV P=C:\\tools\nENV Q=`$HOME\n");
+        assert_eq!(envs[0], vec![("P".to_string(), "C:\\tools".to_string())]);
+        assert_eq!(
+            envs[1],
+            vec![("Q".to_string(), format!("{ESCAPED_DOLLAR}HOME"))]
+        );
+    }
+
     #[test]
     fn test_parse_env_unquoted_backslash_escaped_space() {
         // Documented Dockerfile idiom: a backslash escapes a space in an

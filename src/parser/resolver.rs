@@ -486,6 +486,27 @@ mod tests {
     }
 
     #[test]
+    fn test_escape_literal_dollars_backtick_escape() {
+        // Under a backtick escape, a backtick (not a backslash) marks an escaped
+        // `$`, a doubled backtick collapses to one, and a backslash is an
+        // ordinary character left untouched.
+        let mut resolver = VariableResolver::new();
+        resolver
+            .vars
+            .insert("HOME".to_string(), "/root".to_string());
+        assert_eq!(
+            resolver.resolve(&escape_literal_dollars("C:/opt/`$HOME", '`')),
+            "C:/opt/$HOME"
+        );
+        // A literal backslash survives: no escape processing for `\`.
+        assert_eq!(
+            escape_literal_dollars("C:\\tools\\$x", '`'),
+            "C:\\tools\\$x"
+        );
+        assert_eq!(escape_literal_dollars("a``b", '`'), "a`b");
+    }
+
+    #[test]
     fn test_escape_literal_dollars_escaped_dollar_flags_resolved() {
         let resolver = VariableResolver::new();
         assert_eq!(
