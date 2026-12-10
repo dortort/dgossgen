@@ -1,8 +1,17 @@
 mod ast;
 mod resolver;
 
-pub use ast::*;
-pub use resolver::*;
+// The parser's public surface: the pipeline entry points (`parse_dockerfile`
+// and `parse_dockerfile_content`, defined below) plus the model types they
+// produce. Named re-exports replace blanket globs so the supported API is
+// distinguishable from implementation detail.
+pub use ast::{
+    ArgInstruction, CommandForm, Dockerfile, Instruction, PortSpec, RawInstruction, Stage,
+};
+pub use resolver::{Resolution, VariableResolver};
+// Literal-dollar escaping is an implementation detail shared with the extractor,
+// not part of the public API.
+pub(crate) use resolver::{process_word, ESCAPED_DOLLAR};
 
 use anyhow::{Context, Result};
 use std::path::Path;
@@ -943,7 +952,9 @@ fn parse_from(args: &str, line_num: usize) -> Result<RawInstruction> {
 fn parse_arg(args: &str, line_num: usize) -> RawInstruction {
     let (name, default) = if let Some(eq_pos) = args.find('=') {
         let name = args[..eq_pos].trim().to_string();
-        let val = args[eq_pos + 1..].trim().trim_matches('"').to_string();
+        // Keep the default verbatim (quotes included); quote removal and variable
+        // resolution happen together later via the Docker-word processing pass.
+        let val = args[eq_pos + 1..].trim().to_string();
         (name, Some(val))
     } else {
         (args.trim().to_string(), None)
