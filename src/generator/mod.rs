@@ -280,15 +280,26 @@ fn build_wait_resources(
         }
     }
 
-    // If no healthcheck but we have process info, add process check
-    if resources.is_empty()
+    // If no healthcheck but we have process info, add a process readiness check
+    // synthesized from the entrypoint. This is still a process assertion, so it
+    // must honor the process policy (like `build_main_resources`) and must not
+    // resurrect a process the user dropped: fire only when the contract still
+    // carries a `ProcessRunning` assertion for that binary (the extractor emits
+    // one for every entrypoint, and the interactive "reject process" prompt
+    // removes it). Otherwise forcing a wait file — e.g. via an explicit
+    // `--primary-port` — would smuggle in a process check the policy disables or
+    // the user declined.
+    let needs_process_fallback = resources.is_empty()
         || !resources
             .iter()
-            .any(|r| matches!(r, GossResource::Command { .. }))
-    {
+            .any(|r| matches!(r, GossResource::Command { .. }));
+    if needs_process_fallback && policy.assert_process_enabled() {
         if let Some(ep) = &contract.entrypoint {
             if let Some(binary) = ep.primary_binary() {
-                if !is_shell_interpreter(&binary) {
+                let process_asserted = contract.assertions.iter().any(|a| {
+                    matches!(&a.kind, AssertionKind::ProcessRunning { name } if *name == binary)
+                });
+                if !is_shell_interpreter(&binary) && process_asserted {
                     resources.push(GossResource::Process {
                         name: binary,
                         running: true,
@@ -955,6 +966,59 @@ EXPOSE 80
             output.goss_wait_yml.is_none(),
             "--no-wait must suppress the gate despite --primary-port: {:?}",
             output.goss_wait_yml
+        );
+    }
+
+    #[test]
+    fn test_primary_port_fallback_honors_disabled_process_policy() {
+        // Forcing a wait file via --primary-port must not smuggle in an
+        // entrypoint-derived process check when assert_process is off; only the
+        // requested port bypasses its policy.
+        let content = "FROM alpine\nENTRYPOINT [\"server\"]\n";
+        let df = parse_dockerfile_content(content).unwrap();
+        let contract = extract_contract(&df, None, &[], &PolicyConfig::default());
+        let policy = PolicyConfig {
+            assert_process: crate::config::AssertionPolicy::Off,
+            ..PolicyConfig::default()
+        };
+
+        let output = generate(&contract, Profile::Standard, &policy, None, Some(9090));
+        let wait = output
+            .goss_wait_yml
+            .expect("an explicit primary port forces a gate");
+        assert!(wait.contains("tcp:9090"), "the primary port gates: {wait}");
+        assert!(
+            !wait.contains("process:"),
+            "a disabled process policy must suppress the entrypoint fallback: {wait}"
+        );
+    }
+
+    #[test]
+    fn test_primary_port_fallback_omits_a_dropped_process() {
+        // Mimic the interactive "reject process" override (it removes the
+        // ProcessRunning assertion): forcing a wait file via --primary-port must
+        // not resurrect the entrypoint process the user declined.
+        let content = "FROM alpine\nENTRYPOINT [\"server\"]\n";
+        let df = parse_dockerfile_content(content).unwrap();
+        let mut contract = extract_contract(&df, None, &[], &PolicyConfig::default());
+        contract
+            .assertions
+            .retain(|a| !matches!(a.kind, AssertionKind::ProcessRunning { .. }));
+
+        let output = generate(
+            &contract,
+            Profile::Standard,
+            &PolicyConfig::default(),
+            None,
+            Some(9090),
+        );
+        let wait = output
+            .goss_wait_yml
+            .expect("an explicit primary port forces a gate");
+        assert!(wait.contains("tcp:9090"), "the primary port gates: {wait}");
+        assert!(
+            !wait.contains("process:"),
+            "a dropped process must not reappear in the wait gate: {wait}"
         );
     }
 
