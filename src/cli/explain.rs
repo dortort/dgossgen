@@ -101,7 +101,7 @@ mod tests {
                 mode: None,
             },
             AssertionKind::PortListening {
-                protocol: "tcp".to_string(),
+                protocol: crate::Protocol::Tcp,
                 port: 8080,
             },
             AssertionKind::ProcessRunning {
@@ -179,7 +179,7 @@ mod tests {
         // The optional filetype and mode enrich the description in order when present.
         let desc = assertion_description(&AssertionKind::FileExists {
             path: "/usr/local/bin/app".to_string(),
-            filetype: Some("file".to_string()),
+            filetype: Some(crate::FileType::File),
             mode: Some("0755".to_string()),
         });
         assert_eq!(
