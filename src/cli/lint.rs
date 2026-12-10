@@ -9,7 +9,7 @@ pub fn lint_goss_content(content: &str, filename: &str, issues: &mut Vec<LintIss
     let options = serde_saphyr::options! {
         // Goss suites routinely reuse one anchor many times, which the ratio heuristic rejects.
         budget: serde_saphyr::budget! { enforce_alias_anchor_ratio: false },
-        reject_non_finite_typeless_float: false,
+        non_finite_float_policy: serde_saphyr::NonFiniteFloatPolicy::AsString,
     };
     let parsed: Result<serde_json::Value, _> =
         serde_saphyr::from_str_with_options(content, options);
