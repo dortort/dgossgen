@@ -9,9 +9,9 @@ pub use ast::{
     ArgInstruction, CommandForm, Dockerfile, Instruction, PortSpec, RawInstruction, Stage,
 };
 pub use resolver::{Resolution, VariableResolver};
-// Literal-dollar escaping is an implementation detail shared with the extractor,
-// not part of the public API.
-pub(crate) use resolver::{escape_literal_dollars, ESCAPED_DOLLAR};
+// Docker-word processing and literal-dollar escaping are implementation details
+// shared with the extractor, not part of the public API.
+pub(crate) use resolver::{process_word, ESCAPED_DOLLAR};
 
 use anyhow::{Context, Result};
 use std::path::Path;

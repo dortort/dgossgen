@@ -73,6 +73,7 @@ pub fn assertion_description(kind: &AssertionKind) -> String {
 mod tests {
     use super::*;
     use crate::extractor::PackageManager;
+    use crate::{FileType, Protocol};
 
     /// Compile-time guard: a wildcard-free match over every `AssertionKind`
     /// variant. Adding a new variant breaks compilation of this test module
@@ -101,7 +102,7 @@ mod tests {
                 mode: None,
             },
             AssertionKind::PortListening {
-                protocol: "tcp".to_string(),
+                protocol: Protocol::Tcp,
                 port: 8080,
             },
             AssertionKind::ProcessRunning {
@@ -179,7 +180,7 @@ mod tests {
         // The optional filetype and mode enrich the description in order when present.
         let desc = assertion_description(&AssertionKind::FileExists {
             path: "/usr/local/bin/app".to_string(),
-            filetype: Some("file".to_string()),
+            filetype: Some(FileType::File),
             mode: Some("0755".to_string()),
         });
         assert_eq!(
