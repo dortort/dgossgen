@@ -53,22 +53,23 @@ pub fn generate(
 
     // When the user names a primary service port with `--primary-port`, the
     // readiness gate should wait on *that* one service port rather than every
-    // exposed port. Resolve it to a single `(port, protocol)` from the port
-    // readiness signals (the `PortListening` wait assertions — EXPOSE plus any
-    // probe-discovered ports), preferring tcp when the same port number is
-    // exposed on several protocols, since a tcp listening check is the reliable
-    // readiness signal and a readiness gate names one service port. A primary
-    // port that is not among those signals has no readiness meaning, so it is
-    // resolved to `None` and the gate is left unchanged rather than invented.
-    let primary_gate: Option<(u16, crate::Protocol)> = primary_port.and_then(|p| {
-        wait_assertions
+    // exposed port. An explicit primary port is authoritative user intent, so it
+    // always resolves to a gate: the protocol is taken from a matching
+    // `PortListening` signal (EXPOSE or probe-discovered, preferring tcp when a
+    // port number is exposed on several protocols), and defaults to tcp when the
+    // port is named but never exposed — the user asked to wait on it, so honoring
+    // that is not "inventing" a gate, it is the whole point of the flag. Leaving
+    // it unresolved would silently drop explicit input, the very bug #21 is about.
+    let primary_gate: Option<(u16, crate::Protocol)> = primary_port.map(|p| {
+        let protocol = wait_assertions
             .iter()
             .filter_map(|a| match &a.kind {
                 AssertionKind::PortListening { protocol, port } if *port == p => Some(*protocol),
                 _ => None,
             })
             .min_by_key(|protocol| u8::from(*protocol != crate::Protocol::Tcp))
-            .map(|protocol| (p, protocol))
+            .unwrap_or(crate::Protocol::Tcp);
+        (p, protocol)
     });
 
     // Determine if we should generate goss_wait.yml
@@ -76,10 +77,13 @@ pub fn generate(
         Some(true) => true,
         Some(false) => false,
         None => {
-            // Auto-detect: generate if healthcheck exists OR exactly one exposed port
+            // Auto-detect: a healthcheck, exactly one exposed port, any wait
+            // assertion, or an explicit --primary-port (authoritative intent to
+            // gate on a specific port) each warrant a readiness gate.
             contract.healthcheck.is_some()
                 || contract.exposed_ports.len() == 1
                 || !wait_assertions.is_empty()
+                || primary_gate.is_some()
         }
     };
 
@@ -880,10 +884,11 @@ EXPOSE 80
     }
 
     #[test]
-    fn test_primary_port_not_exposed_leaves_gate_unchanged() {
-        // A primary port the Dockerfile never exposes has no readiness signal:
-        // honor nothing silently rather than inventing a gate, so the existing
-        // exposed port still gates.
+    fn test_primary_port_overrides_a_different_exposed_port() {
+        // An explicit --primary-port is authoritative: even when it names a port
+        // the Dockerfile does not EXPOSE, the readiness gate must wait on that
+        // port (tcp by default) rather than the exposed one. Honoring explicit
+        // input is the whole point of the flag.
         let content = "FROM alpine\nEXPOSE 8080\n";
         let df = parse_dockerfile_content(content).unwrap();
         let contract = extract_contract(&df, None, &[], &PolicyConfig::default());
@@ -897,12 +902,59 @@ EXPOSE 80
         );
         let wait = output.goss_wait_yml.expect("a wait file is generated");
         assert!(
-            wait.contains("tcp:8080"),
-            "the exposed port still gates when the primary is absent: {wait}"
+            wait.contains("tcp:9090"),
+            "the explicit primary port must gate: {wait}"
         );
         assert!(
-            !wait.contains("tcp:9090"),
-            "an unexposed primary port must not be invented: {wait}"
+            !wait.contains("tcp:8080"),
+            "the non-primary exposed port must not gate: {wait}"
+        );
+    }
+
+    #[test]
+    fn test_primary_port_forces_a_gate_with_no_other_signal() {
+        // With no HEALTHCHECK, no EXPOSE, and no wait assertions, an explicit
+        // --primary-port must still produce a readiness gate (tcp) — otherwise
+        // the flag is silently a no-op, the exact failure #21 targets.
+        let content = "FROM alpine\nCMD [\"/app/server\"]\n";
+        let df = parse_dockerfile_content(content).unwrap();
+        let contract = extract_contract(&df, None, &[], &PolicyConfig::default());
+
+        let output = generate(
+            &contract,
+            Profile::Standard,
+            &PolicyConfig::default(),
+            None,
+            Some(9090),
+        );
+        let wait = output
+            .goss_wait_yml
+            .expect("an explicit primary port forces a readiness gate");
+        assert!(
+            wait.contains("tcp:9090"),
+            "the explicit primary port gates even without an EXPOSE: {wait}"
+        );
+    }
+
+    #[test]
+    fn test_no_wait_suppresses_even_an_explicit_primary_port() {
+        // --no-wait (force_wait = Some(false)) is itself explicit intent and must
+        // win over --primary-port: no readiness gate is generated at all.
+        let content = "FROM alpine\nEXPOSE 9090\n";
+        let df = parse_dockerfile_content(content).unwrap();
+        let contract = extract_contract(&df, None, &[], &PolicyConfig::default());
+
+        let output = generate(
+            &contract,
+            Profile::Standard,
+            &PolicyConfig::default(),
+            Some(false),
+            Some(9090),
+        );
+        assert!(
+            output.goss_wait_yml.is_none(),
+            "--no-wait must suppress the gate despite --primary-port: {:?}",
+            output.goss_wait_yml
         );
     }
 
