@@ -340,6 +340,7 @@ mod tests {
     use super::*;
     use crate::extractor::ContractAssertion;
     use crate::parser::PortSpec;
+    use crate::Protocol;
 
     fn session() -> InteractiveSession {
         InteractiveSession {
@@ -480,7 +481,7 @@ mod tests {
         let mut contract = RuntimeContract {
             exposed_ports: vec![PortSpec {
                 port: 8080,
-                protocol: "tcp".to_string(),
+                protocol: Protocol::Tcp,
             }],
             ..Default::default()
         };

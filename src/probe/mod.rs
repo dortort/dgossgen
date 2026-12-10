@@ -1,4 +1,5 @@
 use anyhow::{bail, Context, Result};
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -88,7 +89,11 @@ pub struct ProbeEvidence {
 
 /// Run the probe pipeline: build, run, inspect, collect evidence.
 pub fn run_probe(config: &ProbeConfig) -> Result<ProbeEvidence> {
-    validate_run_args(&config.run_args, config.allow_unsafe_run_args)?;
+    validate_run_args(
+        &config.run_args,
+        config.allow_unsafe_run_args,
+        &config.context,
+    )?;
 
     let rt = config.runtime.to_string();
     let image_tag = format!("dgossgen-probe-{}", std::process::id());
@@ -164,18 +169,18 @@ pub fn run_probe(config: &ProbeConfig) -> Result<ProbeEvidence> {
     )
 }
 
-fn validate_run_args(run_args: &[String], allow_unsafe: bool) -> Result<()> {
+fn validate_run_args(run_args: &[String], allow_unsafe: bool, context: &str) -> Result<()> {
     if allow_unsafe {
         return Ok(());
     }
 
     for arg in run_args {
-        validate_single_run_arg(arg)?;
+        validate_single_run_arg(arg, context)?;
     }
     Ok(())
 }
 
-fn validate_single_run_arg(arg: &str) -> Result<()> {
+fn validate_single_run_arg(arg: &str, context: &str) -> Result<()> {
     if arg.trim() != arg || arg.chars().any(char::is_whitespace) {
         bail!(
             "invalid --run-arg '{}': only single-token flags are accepted in safe mode; use --unsafe-run-arg to bypass",
@@ -198,13 +203,7 @@ fn validate_single_run_arg(arg: &str) -> Result<()> {
     }
 
     if let Some(value) = arg.strip_prefix("--env-file=") {
-        if !value.is_empty() && !value.starts_with('/') && !value.starts_with("..") {
-            return Ok(());
-        }
-        bail!(
-            "invalid --run-arg '{}': unsafe --env-file path; use --unsafe-run-arg to bypass",
-            arg
-        );
+        return validate_env_file_path(value, context);
     }
 
     if arg.starts_with("--cpus=")
@@ -241,6 +240,62 @@ fn validate_single_run_arg(arg: &str) -> Result<()> {
         "blocked --run-arg '{}': not allowlisted in safe mode; use --unsafe-run-arg to bypass",
         arg
     );
+}
+
+/// Safe-mode containment check for a `--env-file=PATH` value.
+///
+/// The previous check rejected only paths that were absolute or began with
+/// `..`, so an embedded traversal such as `x/../../../etc/passwd` slipped
+/// through. Docker resolves a relative `--env-file` path against the CLI's
+/// working directory, so resolve it the same way, then require the
+/// canonicalized result to live inside the canonicalized build context.
+/// Canonicalization resolves `..` segments and symlinks on both sides and
+/// fails for a path that does not exist, so this rejects embedded traversal,
+/// absolute escapes, symlinks pointing outside the context, and missing files.
+fn validate_env_file_path(value: &str, context: &str) -> Result<()> {
+    if value.is_empty() {
+        bail!("invalid --run-arg '--env-file=': empty path; use --unsafe-run-arg to bypass");
+    }
+
+    let context_root = std::fs::canonicalize(context).with_context(|| {
+        format!(
+            "resolving build context '{}' for --env-file validation",
+            context
+        )
+    })?;
+
+    let candidate = Path::new(value);
+    let resolved = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .context("determining current directory for --env-file validation")?
+            .join(candidate)
+    };
+
+    let canonical = std::fs::canonicalize(&resolved).map_err(|_| {
+        anyhow::anyhow!(
+            "invalid --run-arg '--env-file={}': path does not exist or is not accessible; use --unsafe-run-arg to bypass",
+            value
+        )
+    })?;
+
+    if !canonical.starts_with(&context_root) {
+        bail!(
+            "invalid --run-arg '--env-file={}': path escapes the build context '{}'; use --unsafe-run-arg to bypass",
+            value,
+            context_root.display()
+        );
+    }
+
+    if !canonical.is_file() {
+        bail!(
+            "invalid --run-arg '--env-file={}': not a regular file; use --unsafe-run-arg to bypass",
+            value
+        );
+    }
+
+    Ok(())
 }
 
 fn is_valid_key_value(value: &str) -> bool {
@@ -507,7 +562,9 @@ pub fn merge_evidence(contract: &mut RuntimeContract, evidence: &ProbeEvidence) 
         if !already_exists {
             contract.assertions.push(ContractAssertion::new(
                 AssertionKind::PortListening {
-                    protocol: proto.clone(),
+                    // Probe evidence carries the protocol as a raw string; map
+                    // it onto the typed enum, defaulting unknown values to tcp.
+                    protocol: proto.parse().unwrap_or_default(),
                     port: *port,
                 },
                 "probe: discovered listening port",
@@ -641,15 +698,16 @@ mod tests {
     #[test]
     fn test_merge_evidence_raises_confidence() {
         use crate::parser::PortSpec;
+        use crate::Protocol;
 
         let mut contract = RuntimeContract {
             exposed_ports: vec![PortSpec {
                 port: 8080,
-                protocol: "tcp".to_string(),
+                protocol: Protocol::Tcp,
             }],
             assertions: vec![ContractAssertion::new(
                 AssertionKind::PortListening {
-                    protocol: "tcp".to_string(),
+                    protocol: Protocol::Tcp,
                     port: 8080,
                 },
                 "EXPOSE 8080",
@@ -679,7 +737,7 @@ mod tests {
             "--security-opt=no-new-privileges".to_string(),
             "--ipc=private".to_string(),
         ];
-        assert!(validate_run_args(&args, false).is_ok());
+        assert!(validate_run_args(&args, false, ".").is_ok());
     }
 
     #[test]
@@ -690,7 +748,9 @@ mod tests {
             "-v=/:/host".to_string(),
         ];
         for arg in args {
-            let err = validate_run_args(&[arg], false).unwrap_err().to_string();
+            let err = validate_run_args(&[arg], false, ".")
+                .unwrap_err()
+                .to_string();
             assert!(err.contains("unsafe-run-arg"));
         }
     }
@@ -702,7 +762,90 @@ mod tests {
             "--network=host".to_string(),
             "--volume=/tmp:/tmp".to_string(),
         ];
-        assert!(validate_run_args(&args, true).is_ok());
+        assert!(validate_run_args(&args, true, ".").is_ok());
+    }
+
+    #[test]
+    fn test_env_file_inside_context_is_accepted() {
+        let ctx = tempfile::tempdir().unwrap();
+        let env_path = ctx.path().join(".env");
+        std::fs::write(&env_path, "APP_ENV=prod\n").unwrap();
+
+        let arg = format!("--env-file={}", env_path.display());
+        assert!(validate_single_run_arg(&arg, ctx.path().to_str().unwrap()).is_ok());
+    }
+
+    #[test]
+    fn test_env_file_empty_path_is_rejected() {
+        let ctx = tempfile::tempdir().unwrap();
+        let err = validate_single_run_arg("--env-file=", ctx.path().to_str().unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("unsafe-run-arg"), "{err}");
+    }
+
+    #[test]
+    fn test_env_file_embedded_traversal_is_rejected() {
+        let ctx = tempfile::tempdir().unwrap();
+        // Classic embedded traversal: never accepted in safe mode.
+        let err = validate_single_run_arg(
+            "--env-file=x/../../../etc/passwd",
+            ctx.path().to_str().unwrap(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("unsafe-run-arg"), "{err}");
+    }
+
+    #[test]
+    fn test_env_file_escaping_context_is_rejected() {
+        // A file that exists but lives outside the context (every path
+        // component is real, so canonicalization succeeds and the containment
+        // check — not the existence check — is what rejects it).
+        let parent = tempfile::tempdir().unwrap();
+        let ctx = parent.path().join("context");
+        std::fs::create_dir(&ctx).unwrap();
+        let outside = parent.path().join("outside.env");
+        std::fs::write(&outside, "SECRET=1\n").unwrap();
+
+        let arg = format!("--env-file={}/../outside.env", ctx.display());
+        let err = validate_single_run_arg(&arg, ctx.to_str().unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("escapes the build context"), "{err}");
+        assert!(err.contains("unsafe-run-arg"), "{err}");
+    }
+
+    #[test]
+    fn test_env_file_nonexistent_is_rejected() {
+        let ctx = tempfile::tempdir().unwrap();
+        let arg = format!("--env-file={}/missing.env", ctx.path().display());
+        let err = validate_single_run_arg(&arg, ctx.path().to_str().unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("does not exist"), "{err}");
+        assert!(err.contains("unsafe-run-arg"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_env_file_symlink_escaping_context_is_rejected() {
+        let parent = tempfile::tempdir().unwrap();
+        let ctx = parent.path().join("context");
+        std::fs::create_dir(&ctx).unwrap();
+        let outside = parent.path().join("outside.env");
+        std::fs::write(&outside, "SECRET=1\n").unwrap();
+
+        // A symlink living inside the context but pointing outside it: the
+        // canonicalized target escapes the context and must be rejected.
+        let link = ctx.join("link.env");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+
+        let arg = format!("--env-file={}", link.display());
+        let err = validate_single_run_arg(&arg, ctx.to_str().unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("escapes the build context"), "{err}");
     }
 
     #[test]

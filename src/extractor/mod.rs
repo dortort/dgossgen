@@ -1,15 +1,23 @@
 mod heuristics;
 mod model;
 
-pub use heuristics::*;
-pub use model::*;
+// Public surface: `extract_contract` (defined below) and the contract model it
+// builds. The `heuristics` helpers are extraction internals reached through the
+// `heuristics::` path within this module, so they are deliberately not
+// re-exported.
+pub use model::{
+    AssertionKind, ComponentKind, ContractAssertion, HealthcheckInfo, InstalledComponent,
+    PackageManager, RuntimeContract,
+};
+// Shared with the generator; crate-internal rather than public API.
+pub(crate) use model::is_shell_interpreter;
 
 use crate::config::{PolicyConfig, REDACTED_PLACEHOLDER};
 use crate::parser::{
-    escape_literal_dollars, CommandForm, Dockerfile, Instruction, PortSpec, Resolution, Stage,
+    process_word, CommandForm, Dockerfile, Instruction, PortSpec, Resolution, Stage,
     VariableResolver,
 };
-use crate::Confidence;
+use crate::{Confidence, FileType, Protocol};
 
 /// Maximum number of individual ports expanded from a single `EXPOSE low-high`
 /// range. Wider ranges are dropped with a warning rather than exploded into
@@ -68,7 +76,7 @@ pub fn extract_contract(
                         value: resolved,
                         unresolved,
                         secret,
-                    } = resolver.resolve_checked(&escape_literal_dollars(dir));
+                    } = resolver.resolve_checked(&process_word(dir));
                     // `None` means unknown (unresolved, secret, or unknown base); never asserted.
                     let new_workdir = if unresolved {
                         contract.warnings.push(format!(
@@ -105,7 +113,7 @@ pub fn extract_contract(
                         contract.assertions.push(ContractAssertion::new(
                             AssertionKind::FileExists {
                                 path,
-                                filetype: Some("directory".to_string()),
+                                filetype: Some(FileType::Directory),
                                 mode: None,
                             },
                             format!("WORKDIR {}", dir),
@@ -121,7 +129,7 @@ pub fn extract_contract(
                         value: resolved,
                         unresolved,
                         secret,
-                    } = resolver.resolve_checked(&escape_literal_dollars(user));
+                    } = resolver.resolve_checked(&process_word(user));
                     fold_user = Some(FoldedUser {
                         raw: user.clone(),
                         resolved,
@@ -137,7 +145,7 @@ pub fn extract_contract(
                             value: resolved,
                             unresolved,
                             secret,
-                        } = resolver.resolve_checked(&escape_literal_dollars(raw_token));
+                        } = resolver.resolve_checked(&process_word(raw_token));
                         if unresolved {
                             contract.warnings.push(format!(
                                 "EXPOSE '{}' contains an unresolved variable (no ARG/ENV default \
@@ -167,7 +175,7 @@ pub fn extract_contract(
                             contract.exposed_ports.push(port_spec.clone());
                             contract.assertions.push(ContractAssertion::new(
                                 AssertionKind::PortListening {
-                                    protocol: port_spec.protocol.clone(),
+                                    protocol: port_spec.protocol,
                                     port: port_spec.port,
                                 },
                                 format!("EXPOSE {}/{}", port_spec.port, port_spec.protocol),
@@ -184,7 +192,7 @@ pub fn extract_contract(
                             value: resolved,
                             secret,
                             ..
-                        } = resolver.resolve_checked(&escape_literal_dollars(vol));
+                        } = resolver.resolve_checked(&process_word(vol));
                         if secret {
                             contract.warnings.push(format!(
                                 "VOLUME '{vol}' uses a secret build arg; volume not recorded"
@@ -205,8 +213,7 @@ pub fn extract_contract(
                     } else {
                         match default.as_deref() {
                             Some(def) => {
-                                let resolved_def =
-                                    resolver.resolve_checked(&escape_literal_dollars(def));
+                                let resolved_def = resolver.resolve_checked(&process_word(def));
                                 if resolved_def.unresolved {
                                     // Leave the name undefined so later uses drop with a warning.
                                     if !resolver.is_locked(name) {
@@ -333,9 +340,9 @@ pub fn extract_contract(
                     let is_dir = full_dest.ends_with('/');
                     let is_entrypoint_script = is_entrypoint_path(&full_dest);
                     let filetype = if is_entrypoint_script {
-                        Some("file".to_string())
+                        Some(FileType::File)
                     } else if is_dir {
-                        Some("directory".to_string())
+                        Some(FileType::Directory)
                     } else {
                         None
                     };
@@ -593,9 +600,22 @@ fn is_reset_exec(cmd: &CommandForm) -> bool {
 /// ranges. Returns any concrete specs plus an optional warning for tokens that
 /// could not be interpreted (unparseable, inverted, or over-wide ranges).
 fn parse_expose_token(token: &str) -> (Vec<PortSpec>, Option<String>) {
-    let (port_part, protocol) = match token.split_once('/') {
-        Some((p, proto)) => (p, proto.to_lowercase()),
-        None => (token, "tcp".to_string()),
+    let (port_part, protocol, proto_warning) = match token.split_once('/') {
+        Some((p, proto)) => match proto.parse::<Protocol>() {
+            Ok(parsed) => (p, parsed, None),
+            // goss only understands tcp/udp; an unknown suffix (which Docker
+            // itself would reject at build time) would otherwise leak into the
+            // port key as e.g. `http:80`, which goss cannot evaluate. Normalize
+            // to the tcp default and surface a warning instead.
+            Err(_) => (
+                p,
+                Protocol::Tcp,
+                Some(format!(
+                    "EXPOSE '{token}' has unknown protocol '{proto}'; assuming tcp"
+                )),
+            ),
+        },
+        None => (token, Protocol::Tcp, None),
     };
 
     if let Some((lo_str, hi_str)) = port_part.split_once('-') {
@@ -631,16 +651,11 @@ fn parse_expose_token(token: &str) -> (Vec<PortSpec>, Option<String>) {
             );
         }
 
-        let specs = (lo..=hi)
-            .map(|port| PortSpec {
-                port,
-                protocol: protocol.clone(),
-            })
-            .collect();
-        (specs, None)
+        let specs = (lo..=hi).map(|port| PortSpec { port, protocol }).collect();
+        (specs, proto_warning)
     } else {
         match port_part.parse::<u16>() {
-            Ok(port) => (vec![PortSpec { port, protocol }], None),
+            Ok(port) => (vec![PortSpec { port, protocol }], proto_warning),
             Err(_) => (
                 Vec::new(),
                 Some(format!(
@@ -694,7 +709,7 @@ fn resolve_dest_path(
         value: resolved_dest,
         unresolved,
         secret,
-    } = resolver.resolve_checked(&escape_literal_dollars(dest));
+    } = resolver.resolve_checked(&process_word(dest));
     if unresolved {
         return DestPath::UnresolvedVar;
     }
@@ -808,13 +823,13 @@ mod tests {
         let mut contract = RuntimeContract {
             exposed_ports: vec![PortSpec {
                 port: 8080,
-                protocol: "tcp".to_string(),
+                protocol: Protocol::Tcp,
             }],
             ..Default::default()
         };
         contract.assertions.push(ContractAssertion::new(
             AssertionKind::PortListening {
-                protocol: "tcp".to_string(),
+                protocol: Protocol::Tcp,
                 port: 5000,
             },
             "probe",
@@ -832,11 +847,11 @@ mod tests {
             exposed_ports: vec![
                 PortSpec {
                     port: 8080,
-                    protocol: "tcp".to_string(),
+                    protocol: Protocol::Tcp,
                 },
                 PortSpec {
                     port: 9090,
-                    protocol: "tcp".to_string(),
+                    protocol: Protocol::Tcp,
                 },
             ],
             ..Default::default()
@@ -852,7 +867,7 @@ mod tests {
         let mut contract = RuntimeContract::default();
         contract.assertions.push(ContractAssertion::new(
             AssertionKind::PortListening {
-                protocol: "tcp".to_string(),
+                protocol: Protocol::Tcp,
                 port: 8080,
             },
             "probe: discovered listening port",
@@ -900,6 +915,118 @@ CMD ["node", "server.js"]
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn test_workdir_double_quotes_are_removed() {
+        // Regression for #58: Docker strips surrounding quotes from a WORKDIR word
+        // before using it, so no quote may leak into the asserted path.
+        let content = "FROM alpine\nWORKDIR \"/opt/x\"\n";
+        let df = parse_dockerfile_content(content).unwrap();
+        let contract = extract_contract(&df, None, &[], &PolicyConfig::default());
+
+        assert_eq!(contract.workdir, Some("/opt/x".to_string()));
+        assert!(dir_paths(&contract).contains(&"/opt/x".to_string()));
+        assert!(contract.warnings.is_empty(), "{:?}", contract.warnings);
+    }
+
+    #[test]
+    fn test_workdir_double_quotes_expand_variables() {
+        // Inside double quotes a live reference still expands, after the quotes
+        // are removed. With HOME=/root, `"/opt/$HOME"` -> `/opt//root`.
+        let content = "FROM alpine\nENV HOME=/root\nWORKDIR \"/opt/$HOME\"\n";
+        let df = parse_dockerfile_content(content).unwrap();
+        let contract = extract_contract(&df, None, &[], &PolicyConfig::default());
+
+        assert_eq!(contract.workdir, Some("/opt//root".to_string()));
+    }
+
+    #[test]
+    fn test_workdir_single_quotes_are_literal() {
+        // Regression for #58: a single-quoted word is fully literal, so `$HOME`
+        // is not expanded even though HOME is defined, and the quotes are removed.
+        let content = "FROM alpine\nENV HOME=/root\nWORKDIR '/opt/$HOME'\n";
+        let df = parse_dockerfile_content(content).unwrap();
+        let contract = extract_contract(&df, None, &[], &PolicyConfig::default());
+
+        assert_eq!(contract.workdir, Some("/opt/$HOME".to_string()));
+        assert!(
+            contract.warnings.is_empty(),
+            "a single-quoted literal is resolved, not unresolved: {:?}",
+            contract.warnings
+        );
+    }
+
+    #[test]
+    fn test_workdir_single_quotes_do_not_process_escapes() {
+        // Regression for #58: inside single quotes a backslash is literal too, so
+        // `'/opt/\$HOME'` keeps both the backslash and the dollar.
+        let content = "FROM alpine\nENV HOME=/root\nWORKDIR '/opt/\\$HOME'\n";
+        let df = parse_dockerfile_content(content).unwrap();
+        let contract = extract_contract(&df, None, &[], &PolicyConfig::default());
+
+        assert_eq!(contract.workdir, Some("/opt/\\$HOME".to_string()));
+    }
+
+    #[test]
+    fn test_user_quotes_are_removed() {
+        // A quoted USER must not keep its quotes in the recorded user.
+        let content = "FROM alpine\nUSER \"nobody\"\n";
+        let df = parse_dockerfile_content(content).unwrap();
+        let contract = extract_contract(&df, None, &[], &PolicyConfig::default());
+
+        assert_eq!(contract.user, Some("nobody".to_string()));
+    }
+
+    #[test]
+    fn test_expose_quoted_port_is_unquoted() {
+        // A quoted EXPOSE port must parse as the bare number, not fail on quotes.
+        let content = "FROM alpine\nEXPOSE \"8080\"\n";
+        let df = parse_dockerfile_content(content).unwrap();
+        let contract = extract_contract(&df, None, &[], &PolicyConfig::default());
+
+        assert_eq!(contract.exposed_ports.len(), 1);
+        assert_eq!(contract.exposed_ports[0].port, 8080);
+    }
+
+    #[test]
+    fn test_volume_quotes_are_removed() {
+        // A quoted VOLUME path is recorded without its quotes.
+        let content = "FROM alpine\nVOLUME \"/data\"\n";
+        let df = parse_dockerfile_content(content).unwrap();
+        let contract = extract_contract(&df, None, &[], &PolicyConfig::default());
+
+        assert_eq!(contract.volumes, vec!["/data".to_string()]);
+    }
+
+    #[test]
+    fn test_copy_dest_quotes_are_removed() {
+        // A quoted COPY destination resolves to the unquoted path.
+        let content = "FROM alpine\nWORKDIR /app\nCOPY app.conf \"/etc/app.conf\"\n";
+        let df = parse_dockerfile_content(content).unwrap();
+        let contract = extract_contract(&df, None, &[], &PolicyConfig::default());
+
+        assert!(dir_paths(&contract).contains(&"/etc/app.conf".to_string()));
+    }
+
+    #[test]
+    fn test_arg_default_quotes_are_removed_before_use() {
+        // A quoted ARG default feeds its unquoted value into a later reference.
+        let content = "FROM alpine\nARG CONF=\"/etc/app\"\nWORKDIR ${CONF}/data\n";
+        let df = parse_dockerfile_content(content).unwrap();
+        let contract = extract_contract(&df, None, &[], &PolicyConfig::default());
+
+        assert_eq!(contract.workdir, Some("/etc/app/data".to_string()));
+    }
+
+    #[test]
+    fn test_arg_single_quoted_default_is_literal() {
+        // A single-quoted ARG default keeps `$` literal rather than expanding it.
+        let content = "FROM alpine\nENV HOME=/root\nARG P='/opt/$HOME'\nWORKDIR ${P}\n";
+        let df = parse_dockerfile_content(content).unwrap();
+        let contract = extract_contract(&df, None, &[], &PolicyConfig::default());
+
+        assert_eq!(contract.workdir, Some("/opt/$HOME".to_string()));
     }
 
     #[test]
@@ -979,10 +1106,13 @@ CMD ["node", "server.js"]
 
     #[test]
     fn test_workdir_backslash_edge_cases() {
+        // With the default escape character `\`, an unquoted backslash escapes the
+        // next character (`\a` -> `a`), matching Docker. A Windows-style path that
+        // needs literal backslashes relies on the `# escape=` directive (#57).
         let cases = [
             ("/opt/cost\\$", "/opt/cost$"),
             ("/opt/\\\\\\$APP", "/opt/\\$APP"),
-            ("/win\\app", "/win\\app"),
+            ("/win\\app", "/winapp"),
             ("/win\\\\app", "/win\\app"),
         ];
         for (dir, expected) in cases {
@@ -1079,7 +1209,7 @@ WORKDIR $APP_HOME
             matches!(
                 &a.kind,
                 AssertionKind::FileExists { path, filetype, .. }
-                    if path == "/app" && filetype.as_deref() == Some("directory")
+                    if path == "/app" && *filetype == Some(FileType::Directory)
             )
         });
         assert!(
@@ -1210,7 +1340,7 @@ COPY other $MISSING/other
             .iter()
             .find(|a| {
                 matches!(&a.kind, AssertionKind::FileExists { filetype, .. }
-                if filetype.as_deref() == Some("directory"))
+                if *filetype == Some(FileType::Directory))
             })
             .expect("expected a workdir directory assertion");
         assert_eq!(workdir.confidence, Confidence::High);
@@ -1564,6 +1694,129 @@ WORKDIR $APP_DIR
             .warnings
             .iter()
             .any(|w| w.starts_with("WORKDIR '$APP_DIR'")));
+    }
+
+    #[test]
+    fn test_global_arg_not_visible_in_stage_body_without_redeclaration() {
+        // Issue #59: a global ARG must not leak into a stage body. Docker expands
+        // `$APP_DIR` to empty here, so dgossgen must not confidently assert /srv/app.
+        let content = r#"
+ARG APP_DIR=/srv/app
+FROM alpine
+WORKDIR $APP_DIR
+"#;
+        let df = parse_dockerfile_content(content).unwrap();
+        let contract = extract_contract(&df, None, &[], &PolicyConfig::default());
+
+        assert_eq!(contract.workdir, None);
+        assert!(
+            !contract.assertions.iter().any(|a| matches!(
+                &a.kind,
+                AssertionKind::FileExists { path, .. } if path.contains("srv/app")
+            )),
+            "a global ARG must not resolve in a stage body without an ARG: {:?}",
+            contract.assertions
+        );
+        assert!(contract
+            .warnings
+            .iter()
+            .any(|w| w.starts_with("WORKDIR '$APP_DIR'") && w.contains("unresolved variable")));
+    }
+
+    #[test]
+    fn test_global_arg_visible_in_stage_body_after_bare_redeclaration() {
+        // Redeclaring the global ARG with a bare `ARG NAME` brings its value in.
+        let content = r#"
+ARG APP_DIR=/srv/app
+FROM alpine
+ARG APP_DIR
+WORKDIR $APP_DIR
+"#;
+        let df = parse_dockerfile_content(content).unwrap();
+        let contract = extract_contract(&df, None, &[], &PolicyConfig::default());
+
+        assert_eq!(contract.workdir, Some("/srv/app".to_string()));
+        assert!(contract.warnings.is_empty(), "{:?}", contract.warnings);
+    }
+
+    #[test]
+    fn test_supplied_global_build_arg_still_needs_stage_redeclaration() {
+        // A `--build-arg` value for a global ARG resolves the FROM image but stays
+        // out of the stage body until the stage redeclares the name.
+        let content = r#"
+ARG APP_DIR=/default
+FROM alpine
+WORKDIR $APP_DIR
+"#;
+        let df = parse_dockerfile_content(content).unwrap();
+        let contract = extract_contract(
+            &df,
+            None,
+            &[("APP_DIR".to_string(), "/supplied".to_string())],
+            &PolicyConfig::default(),
+        );
+
+        assert_eq!(contract.workdir, None);
+        assert!(
+            !contract.assertions.iter().any(|a| matches!(
+                &a.kind,
+                AssertionKind::FileExists { path, .. } if path.contains("supplied") || path.contains("default")
+            )),
+            "a supplied global build arg must not leak into the stage body: {:?}",
+            contract.assertions
+        );
+    }
+
+    #[test]
+    fn test_bare_stage_arg_prefers_global_over_parent_inherited_value() {
+        // BuildKit precedence: a bare `ARG V` in a child stage takes the global
+        // value, not the value inherited from the parent stage.
+        let content = r#"
+ARG V=global
+FROM alpine AS base
+ARG V=parent
+FROM base
+ARG V
+WORKDIR /opt/$V
+"#;
+        let df = parse_dockerfile_content(content).unwrap();
+        let contract = extract_contract(&df, None, &[], &PolicyConfig::default());
+
+        assert_eq!(contract.workdir, Some("/opt/global".to_string()));
+        assert!(
+            !contract.assertions.iter().any(|a| matches!(
+                &a.kind,
+                AssertionKind::FileExists { path, .. } if path.contains("parent")
+            )),
+            "the parent-inherited ARG value must not win over the global: {:?}",
+            contract.assertions
+        );
+    }
+
+    #[test]
+    fn test_secret_global_arg_redeclared_in_stage_is_dropped() {
+        // A secret-named global ARG pulled into a stage body keeps its taint, so no
+        // assertion that would embed the secret value is emitted.
+        let content = r#"
+ARG DB_PASSWORD
+FROM alpine
+ARG DB_PASSWORD
+WORKDIR /srv/$DB_PASSWORD
+"#;
+        let df = parse_dockerfile_content(content).unwrap();
+        let contract = extract_contract(
+            &df,
+            None,
+            &[("DB_PASSWORD".to_string(), "hunter2".to_string())],
+            &PolicyConfig::default(),
+        );
+
+        assert_eq!(contract.workdir, None);
+        assert!(!format!("{contract:?}").contains("hunter2"));
+        assert!(contract
+            .warnings
+            .iter()
+            .any(|w| w.starts_with("WORKDIR '/srv/$DB_PASSWORD'") && w.contains("secret")));
     }
 
     #[test]
@@ -2343,7 +2596,7 @@ EXPOSE ${PORT}
 
         assert_eq!(contract.exposed_ports.len(), 1);
         assert_eq!(contract.exposed_ports[0].port, 8080);
-        assert_eq!(contract.exposed_ports[0].protocol, "tcp");
+        assert_eq!(contract.exposed_ports[0].protocol, Protocol::Tcp);
         assert!(contract.warnings.is_empty());
 
         let port_assertion = contract
@@ -2366,7 +2619,7 @@ EXPOSE $PORT/udp
 
         assert_eq!(contract.exposed_ports.len(), 1);
         assert_eq!(contract.exposed_ports[0].port, 9000);
-        assert_eq!(contract.exposed_ports[0].protocol, "udp");
+        assert_eq!(contract.exposed_ports[0].protocol, Protocol::Udp);
         assert!(contract.warnings.is_empty());
     }
 
@@ -2394,7 +2647,10 @@ EXPOSE 8000-8001/udp
         let contract = extract_contract(&df, None, &[], &PolicyConfig::default());
 
         assert_eq!(contract.exposed_ports.len(), 2);
-        assert!(contract.exposed_ports.iter().all(|p| p.protocol == "udp"));
+        assert!(contract
+            .exposed_ports
+            .iter()
+            .all(|p| p.protocol == Protocol::Udp));
     }
 
     #[test]
@@ -2431,14 +2687,14 @@ EXPOSE 1024-65535
             parse_expose_token("8080").0,
             vec![PortSpec {
                 port: 8080,
-                protocol: "tcp".to_string()
+                protocol: Protocol::Tcp
             }]
         );
         assert_eq!(
             parse_expose_token("53/udp").0,
             vec![PortSpec {
                 port: 53,
-                protocol: "udp".to_string()
+                protocol: Protocol::Udp
             }]
         );
         assert_eq!(parse_expose_token("8000-8002").0.len(), 3);
@@ -2450,6 +2706,30 @@ EXPOSE 1024-65535
         let (specs, warning) = parse_expose_token("notaport");
         assert!(specs.is_empty());
         assert!(warning.unwrap().contains("not a valid port"));
+    }
+
+    #[test]
+    fn test_parse_expose_token_unknown_protocol_normalizes_to_tcp() {
+        // An unknown protocol suffix (which Docker itself rejects at build
+        // time) must not leak into the port key as e.g. `http:80`. It is
+        // normalized to tcp and a warning is surfaced instead.
+        let (specs, warning) = parse_expose_token("80/http");
+        assert_eq!(
+            specs,
+            vec![PortSpec {
+                port: 80,
+                protocol: Protocol::Tcp
+            }]
+        );
+        let warning = warning.expect("unknown protocol should warn");
+        assert!(warning.contains("unknown protocol"));
+        assert!(warning.contains("http"));
+
+        // A range with an unknown protocol normalizes every spec and still warns.
+        let (specs, warning) = parse_expose_token("8000-8001/sctp");
+        assert!(specs.iter().all(|s| s.protocol == Protocol::Tcp));
+        assert_eq!(specs.len(), 2);
+        assert!(warning.unwrap().contains("unknown protocol"));
     }
 
     fn env_value<'a>(contract: &'a RuntimeContract, key: &str) -> Option<&'a str> {
@@ -2604,7 +2884,7 @@ COPY docker-entrypoint.sh /docker-entrypoint.sh
                 filetype: Some(ft),
                 mode: Some(mode),
                 ..
-            } if ft == "file" && mode == "0755"
+            } if *ft == FileType::File && mode == "0755"
         ));
     }
 
