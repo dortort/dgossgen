@@ -1,6 +1,6 @@
 use crate::config::ServicePattern;
 use crate::parser::CommandForm;
-use crate::Confidence;
+use crate::{Confidence, FileType};
 
 use super::model::{
     AssertionKind, ComponentKind, ContractAssertion, InstalledComponent, PackageManager,
@@ -202,7 +202,7 @@ static BUILTIN_RULES: LazyLock<Vec<ServiceRule>> = LazyLock::new(|| {
 /// `process`/`config_path`/`version_cmd` (which would detect a component yet
 /// assert nothing — itself a silent no-op). Dropping an empty-payload override
 /// also leaves the matching built-in intact rather than wiping it.
-pub fn effective_service_rules(user_patterns: &[ServicePattern]) -> Vec<ServiceRule> {
+pub(crate) fn effective_service_rules(user_patterns: &[ServicePattern]) -> Vec<ServiceRule> {
     let mut rules: Vec<ServiceRule> = BUILTIN_RULES.clone();
     for pattern in user_patterns {
         let name = pattern.name.trim();
@@ -253,7 +253,7 @@ fn word_boundary_regex(name: &str) -> Regex {
 }
 
 /// Analyze a RUN command for installed packages and generate assertions.
-pub fn analyze_run_command(cmd: &CommandForm, source_line: usize) -> Vec<ContractAssertion> {
+pub(crate) fn analyze_run_command(cmd: &CommandForm, source_line: usize) -> Vec<ContractAssertion> {
     let cmd_str = cmd.to_string_lossy();
     let mut assertions = Vec::new();
 
@@ -302,7 +302,10 @@ pub fn analyze_run_command(cmd: &CommandForm, source_line: usize) -> Vec<Contrac
 }
 
 /// Detect installed components from a RUN command, using the built-in rules.
-pub fn detect_installed_components(cmd: &CommandForm) -> Vec<InstalledComponent> {
+/// A test-only convenience; production code threads the effective rule set
+/// (built-ins plus user `service_patterns`) through [`detect_components_with`].
+#[cfg(test)]
+fn detect_installed_components(cmd: &CommandForm) -> Vec<InstalledComponent> {
     detect_components_with(cmd, &BUILTIN_RULES)
 }
 
@@ -332,7 +335,10 @@ pub(crate) fn detect_components_with(
 }
 
 /// Generate assertions for known service patterns, using the built-in rules.
-pub fn generate_service_assertions(components: &[InstalledComponent]) -> Vec<ContractAssertion> {
+/// A test-only convenience; production code calls [`service_assertions_with`]
+/// with the effective rule set (built-ins plus user `service_patterns`).
+#[cfg(test)]
+fn generate_service_assertions(components: &[InstalledComponent]) -> Vec<ContractAssertion> {
     service_assertions_with(components, &BUILTIN_RULES)
 }
 
@@ -356,7 +362,7 @@ pub(crate) fn service_assertions_with(
             assertions.push(ContractAssertion::new(
                 AssertionKind::FileExists {
                     path: path.clone(),
-                    filetype: Some("file".to_string()),
+                    filetype: Some(FileType::File),
                     mode: None,
                 },
                 provenance.clone(),
@@ -891,7 +897,7 @@ mod tests {
         assert!(matches!(
             &assertions[0].kind,
             AssertionKind::FileExists { path, filetype, .. }
-                if path == "/etc/nginx/nginx.conf" && filetype.as_deref() == Some("file")
+                if path == "/etc/nginx/nginx.conf" && *filetype == Some(FileType::File)
         ));
         assert!(matches!(
             &assertions[1].kind,
@@ -1363,7 +1369,7 @@ mod tests {
         assert!(matches!(
             &nginx[0].kind,
             AssertionKind::FileExists { path, filetype, .. }
-                if path == "/etc/nginx/nginx.conf" && filetype.as_deref() == Some("file")
+                if path == "/etc/nginx/nginx.conf" && *filetype == Some(FileType::File)
         ));
         assert!(matches!(
             &nginx[1].kind,

@@ -9,7 +9,7 @@ pub fn lint_goss_content(content: &str, filename: &str, issues: &mut Vec<LintIss
     let options = serde_saphyr::options! {
         // Goss suites routinely reuse one anchor many times, which the ratio heuristic rejects.
         budget: serde_saphyr::budget! { enforce_alias_anchor_ratio: false },
-        reject_non_finite_typeless_float: false,
+        non_finite_float_policy: serde_saphyr::NonFiniteFloatPolicy::AsString,
     };
     let parsed: Result<serde_json::Value, _> =
         serde_saphyr::from_str_with_options(content, options);
@@ -177,5 +177,22 @@ mod tests {
             lint("command:\n  a:\n    exec: x\n  a:\n    exec: y\n"),
             vec!["Invalid YAML syntax"]
         );
+    }
+
+    #[test]
+    fn test_lint_many_processes_flagged_over_three() {
+        // More than three process assertions raises the flake-risk finding.
+        let yaml = "process:\n  a: {}\n  b: {}\n  c: {}\n  d: {}\n";
+        assert_eq!(
+            lint(yaml),
+            vec!["Many process assertions (>3) increase flake risk"]
+        );
+    }
+
+    #[test]
+    fn test_lint_three_processes_not_flagged() {
+        // Exactly three is the boundary: at or below the threshold, no finding.
+        let yaml = "process:\n  a: {}\n  b: {}\n  c: {}\n";
+        assert!(lint(yaml).is_empty());
     }
 }
