@@ -209,35 +209,51 @@ pub(crate) fn effective_service_rules(user_patterns: &[ServicePattern]) -> Vec<S
         if name.is_empty() {
             continue;
         }
-        // A row that asserts nothing would only add a detectable-but-silent
-        // component; skip it (and thus never wipe a built-in via an empty
-        // override).
-        if pattern.process.is_none()
-            && pattern.config_path.is_none()
-            && pattern.version_cmd.is_none()
-        {
+        // Treat blank/whitespace-only payload fields as absent: an override that
+        // sets `config_path: ""` must not replace the built-in with an
+        // empty-path check, and a row with no usable field at all must be
+        // skipped (never wiping a matching built-in via an empty override).
+        let config_path = non_blank(pattern.config_path.as_deref());
+        let version_cmd = non_blank(pattern.version_cmd.as_deref());
+        let process = non_blank(pattern.process.as_deref());
+        if config_path.is_none() && version_cmd.is_none() && process.is_none() {
             continue;
         }
 
         if let Some(existing) = rules.iter_mut().find(|r| r.name.eq_ignore_ascii_case(name)) {
-            existing.config_path = pattern.config_path.clone();
-            existing.version_cmd = pattern.version_cmd.clone();
-            existing.process = pattern.process.clone();
+            existing.config_path = config_path;
+            existing.version_cmd = version_cmd;
+            existing.process = process;
             existing.confidence = Confidence::Medium;
             if existing.detect.is_none() {
-                existing.detect = Some(word_boundary_regex(name));
+                // A built-in enrichment-only row gains detection by its name; a
+                // name too large to compile simply stays undetectable.
+                existing.detect = word_boundary_regex(name);
             }
         } else {
+            // Skip a brand-new rule whose name cannot compile to a detection
+            // regex rather than panicking on pathological `.dgossgen.yml` input.
+            let Some(detect) = word_boundary_regex(name) else {
+                continue;
+            };
             let mut rule = ServiceRule::new(name, None, ComponentKind::Package);
-            rule.detect = Some(word_boundary_regex(name));
-            rule.config_path = pattern.config_path.clone();
-            rule.version_cmd = pattern.version_cmd.clone();
-            rule.process = pattern.process.clone();
+            rule.detect = Some(detect);
+            rule.config_path = config_path;
+            rule.version_cmd = version_cmd;
+            rule.process = process;
             rule.confidence = Confidence::Medium;
             rules.push(rule);
         }
     }
     rules
+}
+
+/// Trim a configured string and treat an empty result as absent.
+fn non_blank(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_string)
 }
 
 /// Compile a whole-token detection regex for a user service: the lowercased,
@@ -246,10 +262,13 @@ pub(crate) fn effective_service_rules(user_patterns: &[ServicePattern]) -> Vec<S
 /// a pattern) and, unlike a bare `\b...\b`, still anchors correctly for names
 /// whose first or last character is not a word character (e.g. `c++`), which a
 /// word boundary would silently fail to match.
-fn word_boundary_regex(name: &str) -> Regex {
+///
+/// Returns `None` if the compiled pattern exceeds the regex size limit, which
+/// only an absurdly long configured name could do — the row is then left
+/// undetectable rather than panicking on hostile `.dgossgen.yml` input.
+fn word_boundary_regex(name: &str) -> Option<Regex> {
     let escaped = regex::escape(&name.to_lowercase());
-    Regex::new(&format!(r"(?:^|[^0-9A-Za-z_]){escaped}(?:$|[^0-9A-Za-z_])"))
-        .expect("an escaped literal is always a valid regex")
+    Regex::new(&format!(r"(?:^|[^0-9A-Za-z_]){escaped}(?:$|[^0-9A-Za-z_])")).ok()
 }
 
 /// Analyze a RUN command for installed packages and generate assertions.
@@ -1276,6 +1295,53 @@ mod tests {
             &a.kind,
             AssertionKind::FileExists { path, .. } if path == "/etc/nginx/nginx.conf"
         )));
+    }
+
+    #[test]
+    fn test_blank_payload_fields_are_treated_as_absent() {
+        // Blank (whitespace-only) payload fields must count as absent: an all-blank
+        // override leaves the built-in intact, and a partially-blank override
+        // applies only the real fields rather than emitting an empty-path check.
+        let cmd = CommandForm::Shell("apt-get install -y nginx".to_string());
+
+        // All-blank override: built-in nginx config + version survive untouched.
+        let all_blank = vec![ServicePattern {
+            name: "nginx".to_string(),
+            process: Some("   ".to_string()),
+            config_path: Some("".to_string()),
+            version_cmd: Some(" ".to_string()),
+        }];
+        let rules = effective_service_rules(&all_blank);
+        let assertions = service_assertions_with(&detect_components_with(&cmd, &rules), &rules);
+        assert!(assertions.iter().any(|a| matches!(
+            &a.kind,
+            AssertionKind::FileExists { path, .. } if path == "/etc/nginx/nginx.conf"
+        )));
+        assert!(assertions.iter().any(|a| matches!(
+            &a.kind,
+            AssertionKind::CommandExit { command, .. } if command == "nginx -v"
+        )));
+
+        // Partial override: only `process` is real; no empty-path FileExists and
+        // the built-in config/version are replaced away.
+        let partial = vec![ServicePattern {
+            name: "nginx".to_string(),
+            process: Some("nginxd".to_string()),
+            config_path: Some("".to_string()),
+            version_cmd: None,
+        }];
+        let rules = effective_service_rules(&partial);
+        let assertions = service_assertions_with(&detect_components_with(&cmd, &rules), &rules);
+        assert!(assertions.iter().any(|a| matches!(
+            &a.kind,
+            AssertionKind::ProcessRunning { name } if name == "nginxd"
+        )));
+        assert!(
+            !assertions
+                .iter()
+                .any(|a| matches!(&a.kind, AssertionKind::FileExists { .. })),
+            "a blank config_path must not emit a FileExists check: {assertions:?}"
+        );
     }
 
     #[test]

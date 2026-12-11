@@ -437,7 +437,14 @@ pub fn extract_contract(
                     contract.assertions.extend(run_assertions);
 
                     // Detect installed components
-                    let components = heuristics::detect_components_with(cmd, &service_rules);
+                    // Stamp each detected component with this RUN's line number;
+                    // the detector reports 0 because it has no line context.
+                    let components = heuristics::detect_components_with(cmd, &service_rules)
+                        .into_iter()
+                        .map(|mut component| {
+                            component.source_line = inst.line_number;
+                            component
+                        });
                     contract.installed_components.extend(components);
                 }
 
