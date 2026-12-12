@@ -85,6 +85,11 @@ pub struct ProbeEvidence {
     pub env_vars: Vec<(String, String)>,
     /// Image inspect data
     pub image_config: Option<serde_json::Value>,
+    /// Human-readable notes about collectors that could not gather evidence
+    /// (the tool was missing, or the container was unresponsive). Surfaced to
+    /// the user so a minimal image that silently yields no evidence explains
+    /// why confidence was not raised, instead of reporting a false success.
+    pub diagnostics: Vec<String>,
 }
 
 /// Run the probe pipeline: build, run, inspect, collect evidence.
@@ -402,50 +407,38 @@ fn collect_evidence(
         }
     }
 
-    // Check running processes
-    let mut ps_cmd = Command::new(runtime);
-    ps_cmd.args(["exec", container, "ps", "aux"]);
-    let ps_output = run_command_with_timeout(ps_cmd, timeout);
-
-    if let Ok(output) = ps_output {
-        if output.status.success() {
-            let text = String::from_utf8_lossy(&output.stdout);
-            for line in text.lines().skip(1) {
-                // Skip header
-                let parts: Vec<&str> = line.split_whitespace().collect();
-                if parts.len() >= 11 {
-                    evidence.running_processes.push(parts[10].to_string());
-                }
-            }
-        }
+    // Check running processes. Procps `ps aux` (11 columns, COMMAND last) and
+    // BusyBox `ps` (4 columns: PID USER TIME COMMAND) differ in layout, so
+    // parsing is header-driven rather than fixed-index. A collector that could
+    // not run, or ran but yielded nothing parseable, records a diagnostic
+    // instead of silently reporting zero processes.
+    let (processes, ps_diag) = collect_processes(runtime, container, timeout);
+    evidence.running_processes = processes;
+    if let Some(diag) = ps_diag {
+        evidence.diagnostics.push(diag);
     }
 
-    // Check open ports (via ss or netstat)
+    // Check open ports (via ss)
     let mut ss_cmd = Command::new(runtime);
     ss_cmd.args(["exec", container, "ss", "-tlnp"]);
-    let ss_output = run_command_with_timeout(ss_cmd, timeout);
-
-    if let Ok(output) = ss_output {
+    if let Ok(output) = run_command_with_timeout(ss_cmd, timeout) {
         if output.status.success() {
-            let text = String::from_utf8_lossy(&output.stdout);
-            for line in text.lines().skip(1) {
-                if let Some(port) = parse_ss_port(line) {
-                    evidence.listening_ports.push((port, "tcp".to_string()));
-                }
-            }
+            evidence.listening_ports = parse_ss_ports(&String::from_utf8_lossy(&output.stdout));
         }
     }
 
     // Check user
     let mut id_cmd = Command::new(runtime);
     id_cmd.args(["exec", container, "id"]);
-    let id_output = run_command_with_timeout(id_cmd, timeout);
-
-    if let Ok(output) = id_output {
-        if output.status.success() {
+    match run_command_with_timeout(id_cmd, timeout) {
+        Ok(output) if output.status.success() => {
             let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
             evidence.user = Some(text);
         }
+        _ => evidence.diagnostics.push(
+            "user probe: `id` is unavailable in the container; user evidence not collected"
+                .to_string(),
+        ),
     }
 
     // Structured env keeps multi-line values in one entry, so redaction can't miss a continuation line.
@@ -467,6 +460,47 @@ fn collect_evidence(
     }
 
     Ok(evidence)
+}
+
+/// Collect the container's running processes, tolerating both procps and
+/// BusyBox `ps`. Returns the parsed command strings and, when nothing could be
+/// gathered, a diagnostic explaining why.
+///
+/// `ps aux` is tried first (procps/coreutils images). If it fails to run or
+/// yields no parseable rows, plain `ps` is tried, which is what BusyBox and
+/// some slim images accept. A running container always has at least PID 1, so
+/// an empty result after both attempts means the collector, not the container,
+/// came up empty — hence the diagnostic.
+fn collect_processes(
+    runtime: &str,
+    container: &str,
+    timeout: Duration,
+) -> (Vec<String>, Option<String>) {
+    for args in [
+        ["exec", container, "ps", "aux"],
+        ["exec", container, "ps", ""],
+    ] {
+        let mut cmd = Command::new(runtime);
+        // The second attempt carries an empty trailing arg; drop it so BusyBox
+        // `ps` is invoked with no operands.
+        cmd.args(args.iter().filter(|a| !a.is_empty()));
+        if let Ok(output) = run_command_with_timeout(cmd, timeout) {
+            if output.status.success() {
+                let procs = parse_ps_output(&String::from_utf8_lossy(&output.stdout));
+                if !procs.is_empty() {
+                    return (procs, None);
+                }
+            }
+        }
+    }
+    (
+        Vec::new(),
+        Some(
+            "process probe: `ps` is unavailable or produced no parseable output in the \
+             container; process evidence not collected"
+                .to_string(),
+        ),
+    )
 }
 
 /// Replace secret-keyed values in every `Env` array of `image inspect` JSON with the placeholder.
@@ -517,7 +551,48 @@ fn parse_env_entries(json: &str, policy: &PolicyConfig) -> Vec<(String, String)>
         .collect()
 }
 
-/// Parse a port number from ss -tlnp output.
+/// Parse the command of each process from `ps` output, tolerating both the
+/// procps `ps aux` layout (11 columns, `COMMAND` last) and the BusyBox layout
+/// (`PID USER TIME COMMAND`, 4 columns). The command column is located from the
+/// header rather than assumed at a fixed index, so neither layout silently
+/// discards every row. The full command (from the command column to end of
+/// line) is kept, which still matches `ProcessRunning` names by substring.
+fn parse_ps_output(text: &str) -> Vec<String> {
+    let mut lines = text.lines();
+    let Some(header) = lines.next() else {
+        return Vec::new();
+    };
+    // procps uses COMMAND, BusyBox uses COMMAND, some BSD variants use ARGS/CMD.
+    let Some(cmd_idx) = header.split_whitespace().position(|tok| {
+        let upper = tok.to_ascii_uppercase();
+        upper == "COMMAND" || upper == "CMD" || upper == "ARGS"
+    }) else {
+        return Vec::new();
+    };
+
+    let mut processes = Vec::new();
+    for line in lines {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() > cmd_idx {
+            let command = parts[cmd_idx..].join(" ");
+            if !command.is_empty() {
+                processes.push(command);
+            }
+        }
+    }
+    processes
+}
+
+/// Parse all listening TCP ports from `ss -tlnp` output (skipping the header).
+fn parse_ss_ports(text: &str) -> Vec<(u16, String)> {
+    text.lines()
+        .skip(1)
+        .filter_map(parse_ss_port)
+        .map(|port| (port, "tcp".to_string()))
+        .collect()
+}
+
+/// Parse a port number from a single `ss -tlnp` line.
 fn parse_ss_port(line: &str) -> Option<u16> {
     // ss output: State Recv-Q Send-Q Local Address:Port ...
     let parts: Vec<&str> = line.split_whitespace().collect();
@@ -598,6 +673,71 @@ mod tests {
     fn test_parse_ss_port() {
         assert_eq!(parse_ss_port("LISTEN 0 128 *:8080 *:*"), Some(8080));
         assert_eq!(parse_ss_port("LISTEN 0 128 0.0.0.0:3000 *:*"), Some(3000));
+    }
+
+    #[test]
+    fn test_parse_ss_ports_skips_header() {
+        let out = "State  Recv-Q Send-Q Local Address:Port Peer Address:Port\n\
+                   LISTEN 0      128    0.0.0.0:8080       0.0.0.0:*\n\
+                   LISTEN 0      128    [::]:443           [::]:*\n";
+        assert_eq!(
+            parse_ss_ports(out),
+            vec![(8080, "tcp".to_string()), (443, "tcp".to_string())]
+        );
+    }
+
+    #[test]
+    fn test_parse_ps_output_procps_aux() {
+        // procps `ps aux`: 11 columns, COMMAND is the last.
+        let out = "USER  PID %CPU %MEM    VSZ   RSS TTY STAT START TIME COMMAND\n\
+                   root    1  0.0  0.1  12345  6789 ?   Ss   10:00 0:00 nginx: master process nginx\n\
+                   root   23  0.0  0.0   2345   456 ?   S    10:00 0:00 /bin/sh\n";
+        let procs = parse_ps_output(out);
+        assert_eq!(
+            procs,
+            vec![
+                "nginx: master process nginx".to_string(),
+                "/bin/sh".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_parse_ps_output_busybox_four_columns() {
+        // BusyBox `ps`: 4 columns, PID USER TIME COMMAND. The old fixed index
+        // (>= 11 cols, parts[10]) discarded every one of these rows.
+        let out = "PID   USER     TIME   COMMAND\n\
+                   1     root     0:00   nginx: master process\n\
+                   7     root     0:00   /usr/sbin/sshd -D\n";
+        let procs = parse_ps_output(out);
+        assert_eq!(
+            procs,
+            vec![
+                "nginx: master process".to_string(),
+                "/usr/sbin/sshd -D".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_parse_ps_output_handles_missing_header_or_command_column() {
+        assert!(parse_ps_output("").is_empty());
+        // A header without a recognizable command column yields nothing rather
+        // than misattributing an arbitrary field as the command.
+        assert!(parse_ps_output("PID USER TIME\n1 root 0:00").is_empty());
+    }
+
+    #[test]
+    fn test_collect_processes_reports_diagnostic_when_tool_missing() {
+        // A runtime that cannot be spawned makes every attempt fail; the
+        // collector must report rather than silently return success.
+        let (procs, diag) = collect_processes(
+            "dgossgen-runtime-does-not-exist",
+            "c",
+            Duration::from_secs(1),
+        );
+        assert!(procs.is_empty());
+        assert!(diag.unwrap().contains("process evidence not collected"));
     }
 
     #[test]
