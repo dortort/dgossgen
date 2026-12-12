@@ -504,22 +504,33 @@ fn collect_processes(
 }
 
 /// Collect listening TCP ports, preferring `ss` and falling back to `netstat`.
-/// Returns the discovered ports and, when neither tool is available, a
-/// diagnostic. A successful `ss`/`netstat` run that legitimately finds no
-/// listening ports returns an empty list with no diagnostic.
+///
+/// `netstat` is tried not only when `ss` fails to run, but also when `ss`
+/// exits successfully yet yields no parseable ports: a stripped or non-standard
+/// `ss` on a minimal image can exit 0 with output this parser does not
+/// understand, and a cross-check with `netstat` recovers the evidence instead
+/// of silently concluding there are no listeners.
+///
+/// A diagnostic is emitted only when *neither* tool could run at all. A tool
+/// that ran successfully and reported zero listeners is a legitimate result
+/// (a container may genuinely expose no ports), so that case returns an empty
+/// list without a diagnostic — flagging it would false-positive on every
+/// portless container.
 fn collect_ports(
     runtime: &str,
     container: &str,
     timeout: Duration,
 ) -> (Vec<(u16, String)>, Option<String>) {
+    let mut ss_ran = false;
     let mut ss_cmd = Command::new(runtime);
     ss_cmd.args(["exec", container, "ss", "-tlnp"]);
     if let Ok(output) = run_command_with_timeout(ss_cmd, timeout) {
         if output.status.success() {
-            return (
-                parse_ss_ports(&String::from_utf8_lossy(&output.stdout)),
-                None,
-            );
+            ss_ran = true;
+            let ports = parse_ss_ports(&String::from_utf8_lossy(&output.stdout));
+            if !ports.is_empty() {
+                return (ports, None);
+            }
         }
     }
 
@@ -534,14 +545,20 @@ fn collect_ports(
         }
     }
 
-    (
-        Vec::new(),
-        Some(
-            "port probe: neither `ss` nor `netstat` is available in the container; \
-             no port evidence collected"
-                .to_string(),
-        ),
-    )
+    if ss_ran {
+        // `ss` worked and reported no listeners; `netstat` is merely absent.
+        // Zero listeners is a valid result, so there is nothing to diagnose.
+        (Vec::new(), None)
+    } else {
+        (
+            Vec::new(),
+            Some(
+                "port probe: neither `ss` nor `netstat` is available in the container; \
+                 no port evidence collected"
+                    .to_string(),
+            ),
+        )
+    }
 }
 
 /// Replace secret-keyed values in every `Env` array of `image inspect` JSON with the placeholder.
