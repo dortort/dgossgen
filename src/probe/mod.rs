@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use crate::config::{PolicyConfig, REDACTED_PLACEHOLDER};
 use crate::extractor::{AssertionKind, ContractAssertion, RuntimeContract};
-use crate::Confidence;
+use crate::{Confidence, Protocol};
 
 /// Runtime to use for container operations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -670,11 +670,23 @@ fn parse_netstat_ports(text: &str) -> Vec<(u16, String)> {
 /// Merge probe evidence into an existing RuntimeContract, raising confidence
 /// where evidence confirms static analysis.
 pub fn merge_evidence(contract: &mut RuntimeContract, evidence: &ProbeEvidence) {
+    // Match evidence on port *and* protocol. All probe port evidence is TCP
+    // (ss/netstat scan TCP only), so matching on the number alone would let a
+    // discovered TCP listener confirm a same-numbered UDP assertion — e.g. a
+    // DNS image declaring `53/udp` and `53/tcp` would see its UDP assertion
+    // promoted to High with no UDP evidence at all.
+    let evidence_confirms = |port: &u16, protocol: Protocol| {
+        evidence
+            .listening_ports
+            .iter()
+            .any(|(p, proto)| p == port && proto.parse::<Protocol>() == Ok(protocol))
+    };
+
     // Raise confidence on port assertions that are confirmed
     for assertion in &mut contract.assertions {
         match &assertion.kind {
-            AssertionKind::PortListening { port, .. } => {
-                if evidence.listening_ports.iter().any(|(p, _)| p == port) {
+            AssertionKind::PortListening { port, protocol } => {
+                if evidence_confirms(port, *protocol) {
                     assertion.confidence = Confidence::High;
                 }
             }
@@ -690,18 +702,24 @@ pub fn merge_evidence(contract: &mut RuntimeContract, evidence: &ProbeEvidence) 
         }
     }
 
-    // Add new evidence-based assertions for discovered ports not in static analysis
+    // Add new evidence-based assertions for discovered ports not already
+    // asserted *for the same protocol*, so a discovered TCP listener is not
+    // suppressed by a same-numbered UDP assertion.
     for (port, proto) in &evidence.listening_ports {
-        let already_exists = contract
-            .assertions
-            .iter()
-            .any(|a| matches!(&a.kind, AssertionKind::PortListening { port: p, .. } if p == port));
+        // Probe evidence carries the protocol as a raw string; map it onto the
+        // typed enum, defaulting unknown values to tcp.
+        let protocol: Protocol = proto.parse().unwrap_or_default();
+        let already_exists = contract.assertions.iter().any(|a| {
+            matches!(
+                &a.kind,
+                AssertionKind::PortListening { port: p, protocol: pr }
+                    if p == port && *pr == protocol
+            )
+        });
         if !already_exists {
             contract.assertions.push(ContractAssertion::new(
                 AssertionKind::PortListening {
-                    // Probe evidence carries the protocol as a raw string; map
-                    // it onto the typed enum, defaulting unknown values to tcp.
-                    protocol: proto.parse().unwrap_or_default(),
+                    protocol,
                     port: *port,
                 },
                 "probe: discovered listening port",
@@ -967,6 +985,66 @@ mod tests {
 
         merge_evidence(&mut contract, &evidence);
         assert_eq!(contract.assertions[0].confidence, Confidence::High);
+    }
+
+    #[test]
+    fn test_merge_evidence_is_protocol_aware() {
+        // A DNS-style image declares a UDP port statically. Probe evidence is
+        // always TCP, so a TCP listener on the same number must neither promote
+        // the UDP assertion nor suppress the real TCP listener.
+        let mut contract = RuntimeContract {
+            assertions: vec![ContractAssertion::new(
+                AssertionKind::PortListening {
+                    protocol: Protocol::Udp,
+                    port: 53,
+                },
+                "EXPOSE 53/udp",
+                1,
+                Confidence::Medium,
+            )],
+            ..Default::default()
+        };
+
+        let evidence = ProbeEvidence {
+            listening_ports: vec![(53, "tcp".to_string())],
+            ..Default::default()
+        };
+
+        merge_evidence(&mut contract, &evidence);
+
+        // The UDP assertion is not promoted by TCP-only evidence.
+        let udp = contract
+            .assertions
+            .iter()
+            .find(|a| {
+                matches!(
+                    &a.kind,
+                    AssertionKind::PortListening {
+                        protocol: Protocol::Udp,
+                        port: 53
+                    }
+                )
+            })
+            .expect("UDP assertion preserved");
+        assert_eq!(udp.confidence, Confidence::Medium);
+
+        // The observed TCP listener is added as its own High-confidence
+        // assertion instead of being suppressed by the UDP assertion.
+        let tcp = contract
+            .assertions
+            .iter()
+            .find(|a| {
+                matches!(
+                    &a.kind,
+                    AssertionKind::PortListening {
+                        protocol: Protocol::Tcp,
+                        port: 53
+                    }
+                )
+            })
+            .expect("TCP listener added");
+        assert_eq!(tcp.confidence, Confidence::High);
+        assert_eq!(contract.assertions.len(), 2);
     }
 
     #[test]
