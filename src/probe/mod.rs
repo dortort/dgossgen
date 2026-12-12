@@ -592,12 +592,18 @@ fn parse_env_entries(json: &str, policy: &PolicyConfig) -> Vec<(String, String)>
         .collect()
 }
 
-/// Parse the command of each process from `ps` output, tolerating both the
+/// Parse the executable of each process from `ps` output, tolerating both the
 /// procps `ps aux` layout (11 columns, `COMMAND` last) and the BusyBox layout
 /// (`PID USER TIME COMMAND`, 4 columns). The command column is located from the
 /// header rather than assumed at a fixed index, so neither layout silently
-/// discards every row. The full command (from the command column to end of
-/// line) is kept, which still matches `ProcessRunning` names by substring.
+/// discards every row.
+///
+/// Only the first token of the command column is kept — the executable, not its
+/// arguments — matching the original procps behavior. `merge_evidence` raises
+/// confidence when a `ProcessRunning` name is a substring of a collected entry,
+/// so keeping the whole argument vector would let an unrelated process raise
+/// confidence merely by naming the target in an argument (e.g. a
+/// `wait-for-it redis:6379` wrapper confirming a `redis` assertion).
 fn parse_ps_output(text: &str) -> Vec<String> {
     let mut lines = text.lines();
     let Some(header) = lines.next() else {
@@ -614,11 +620,8 @@ fn parse_ps_output(text: &str) -> Vec<String> {
     let mut processes = Vec::new();
     for line in lines {
         let parts: Vec<&str> = line.split_whitespace().collect();
-        if parts.len() > cmd_idx {
-            let command = parts[cmd_idx..].join(" ");
-            if !command.is_empty() {
-                processes.push(command);
-            }
+        if let Some(executable) = parts.get(cmd_idx) {
+            processes.push((*executable).to_string());
         }
     }
     processes
@@ -747,35 +750,41 @@ mod tests {
 
     #[test]
     fn test_parse_ps_output_procps_aux() {
-        // procps `ps aux`: 11 columns, COMMAND is the last.
+        // procps `ps aux`: 11 columns, COMMAND is the last. Only the executable
+        // token is kept, so the trailing `master process nginx` arguments are
+        // dropped (they must not be matched against ProcessRunning names).
         let out = "USER  PID %CPU %MEM    VSZ   RSS TTY STAT START TIME COMMAND\n\
                    root    1  0.0  0.1  12345  6789 ?   Ss   10:00 0:00 nginx: master process nginx\n\
                    root   23  0.0  0.0   2345   456 ?   S    10:00 0:00 /bin/sh\n";
         let procs = parse_ps_output(out);
-        assert_eq!(
-            procs,
-            vec![
-                "nginx: master process nginx".to_string(),
-                "/bin/sh".to_string(),
-            ]
-        );
+        assert_eq!(procs, vec!["nginx:".to_string(), "/bin/sh".to_string()]);
     }
 
     #[test]
     fn test_parse_ps_output_busybox_four_columns() {
         // BusyBox `ps`: 4 columns, PID USER TIME COMMAND. The old fixed index
-        // (>= 11 cols, parts[10]) discarded every one of these rows.
+        // (>= 11 cols, parts[10]) discarded every one of these rows. Arguments
+        // (`-D`) are dropped; only the executable is kept.
         let out = "PID   USER     TIME   COMMAND\n\
                    1     root     0:00   nginx: master process\n\
                    7     root     0:00   /usr/sbin/sshd -D\n";
         let procs = parse_ps_output(out);
         assert_eq!(
             procs,
-            vec![
-                "nginx: master process".to_string(),
-                "/usr/sbin/sshd -D".to_string(),
-            ]
+            vec!["nginx:".to_string(), "/usr/sbin/sshd".to_string()]
         );
+    }
+
+    #[test]
+    fn test_parse_ps_output_executable_excludes_arguments() {
+        // A ProcessRunning{name} must not be confirmed by an unrelated process
+        // that merely names the target in an argument, so arguments are not
+        // retained in the collected process list.
+        let out = "PID USER TIME COMMAND\n\
+                   1   root 0:00 sh -c wait-for-it redis:6379\n";
+        let procs = parse_ps_output(out);
+        assert_eq!(procs, vec!["sh".to_string()]);
+        assert!(!procs.iter().any(|p| p.contains("redis")));
     }
 
     #[test]
