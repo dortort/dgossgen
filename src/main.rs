@@ -437,6 +437,14 @@ fn cmd_probe(
     );
 
     let evidence = probe::run_probe(&probe_config)?;
+
+    // Surface why any collector came up empty (missing tool, unresponsive
+    // container) so a minimal image does not silently report a successful probe
+    // that raised no confidence.
+    for diag in &evidence.diagnostics {
+        eprintln!("{} {}", style("warning:").yellow(), diag);
+    }
+
     probe::merge_evidence(&mut contract, &evidence);
 
     eprintln!("{}", style("Probe complete. Evidence merged.").green());
