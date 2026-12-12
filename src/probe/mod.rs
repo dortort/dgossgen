@@ -418,13 +418,13 @@ fn collect_evidence(
         evidence.diagnostics.push(diag);
     }
 
-    // Check open ports (via ss)
-    let mut ss_cmd = Command::new(runtime);
-    ss_cmd.args(["exec", container, "ss", "-tlnp"]);
-    if let Ok(output) = run_command_with_timeout(ss_cmd, timeout) {
-        if output.status.success() {
-            evidence.listening_ports = parse_ss_ports(&String::from_utf8_lossy(&output.stdout));
-        }
+    // Check open ports. Prefer `ss`; fall back to `netstat` for images (stock
+    // Alpine/BusyBox) that ship netstat but not ss. If neither tool is present
+    // the scan is reported as skipped rather than as "no ports listening".
+    let (ports, ports_diag) = collect_ports(runtime, container, timeout);
+    evidence.listening_ports = ports;
+    if let Some(diag) = ports_diag {
+        evidence.diagnostics.push(diag);
     }
 
     // Check user
@@ -498,6 +498,47 @@ fn collect_processes(
         Some(
             "process probe: `ps` is unavailable or produced no parseable output in the \
              container; process evidence not collected"
+                .to_string(),
+        ),
+    )
+}
+
+/// Collect listening TCP ports, preferring `ss` and falling back to `netstat`.
+/// Returns the discovered ports and, when neither tool is available, a
+/// diagnostic. A successful `ss`/`netstat` run that legitimately finds no
+/// listening ports returns an empty list with no diagnostic.
+fn collect_ports(
+    runtime: &str,
+    container: &str,
+    timeout: Duration,
+) -> (Vec<(u16, String)>, Option<String>) {
+    let mut ss_cmd = Command::new(runtime);
+    ss_cmd.args(["exec", container, "ss", "-tlnp"]);
+    if let Ok(output) = run_command_with_timeout(ss_cmd, timeout) {
+        if output.status.success() {
+            return (
+                parse_ss_ports(&String::from_utf8_lossy(&output.stdout)),
+                None,
+            );
+        }
+    }
+
+    let mut netstat_cmd = Command::new(runtime);
+    netstat_cmd.args(["exec", container, "netstat", "-tln"]);
+    if let Ok(output) = run_command_with_timeout(netstat_cmd, timeout) {
+        if output.status.success() {
+            return (
+                parse_netstat_ports(&String::from_utf8_lossy(&output.stdout)),
+                None,
+            );
+        }
+    }
+
+    (
+        Vec::new(),
+        Some(
+            "port probe: neither `ss` nor `netstat` is available in the container; \
+             no port evidence collected"
                 .to_string(),
         ),
     )
@@ -603,6 +644,24 @@ fn parse_ss_port(line: &str) -> Option<u16> {
         }
     }
     None
+}
+
+/// Parse all listening TCP ports from `netstat -tln` output. Only `tcp`/`tcp6`
+/// rows in the `LISTEN` state are considered; the local address is the fourth
+/// column and the port follows its last colon (handling IPv6 `:::80`).
+fn parse_netstat_ports(text: &str) -> Vec<(u16, String)> {
+    let mut ports = Vec::new();
+    for line in text.lines() {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() >= 4 && parts[0].starts_with("tcp") && parts.contains(&"LISTEN") {
+            if let Some(colon_pos) = parts[3].rfind(':') {
+                if let Ok(port) = parts[3][colon_pos + 1..].parse::<u16>() {
+                    ports.push((port, "tcp".to_string()));
+                }
+            }
+        }
+    }
+    ports
 }
 
 /// Merge probe evidence into an existing RuntimeContract, raising confidence
@@ -738,6 +797,41 @@ mod tests {
         );
         assert!(procs.is_empty());
         assert!(diag.unwrap().contains("process evidence not collected"));
+    }
+
+    #[test]
+    fn test_collect_ports_reports_diagnostic_when_tools_missing() {
+        let (ports, diag) = collect_ports(
+            "dgossgen-runtime-does-not-exist",
+            "c",
+            Duration::from_secs(1),
+        );
+        assert!(ports.is_empty());
+        let diag = diag.unwrap();
+        assert!(diag.contains("ss"));
+        assert!(diag.contains("netstat"));
+    }
+
+    #[test]
+    fn test_parse_netstat_ports_listening_only() {
+        // netstat -tln: LISTEN rows for tcp and tcp6, plus noise that must be
+        // ignored (header lines and an ESTABLISHED connection).
+        let out = "Active Internet connections (only servers)\n\
+                   Proto Recv-Q Send-Q Local Address  Foreign Address State\n\
+                   tcp        0      0 0.0.0.0:8080   0.0.0.0:*       LISTEN\n\
+                   tcp6       0      0 :::443         :::*            LISTEN\n\
+                   tcp        0      0 10.0.0.2:54321 10.0.0.3:5432   ESTABLISHED\n";
+        assert_eq!(
+            parse_netstat_ports(out),
+            vec![(8080, "tcp".to_string()), (443, "tcp".to_string())]
+        );
+    }
+
+    #[test]
+    fn test_parse_netstat_ports_empty_when_no_listeners() {
+        let out = "Active Internet connections (only servers)\n\
+                   Proto Recv-Q Send-Q Local Address Foreign Address State\n";
+        assert!(parse_netstat_ports(out).is_empty());
     }
 
     #[test]
