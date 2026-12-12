@@ -439,10 +439,14 @@ fn cmd_probe(
     let evidence = probe::run_probe(&probe_config)?;
 
     // Surface why any collector came up empty (missing tool, unresponsive
-    // container) so a minimal image does not silently report a successful probe
-    // that raised no confidence.
+    // container) so a minimal image does not silently report a probe that
+    // raised no confidence. These are informational `note:` lines, not
+    // `warning:`s: a legitimately minimal image (e.g. distroless, lacking
+    // ps/ss/netstat) cannot be probed in-container, which is expected rather
+    // than an error, so it must not flip the exit status. Exit code 2 stays
+    // reserved for generator warnings (see `emit_output`), matching the README.
     for diag in &evidence.diagnostics {
-        eprintln!("{} {}", style("warning:").yellow(), diag);
+        eprintln!("{} {}", style("note:").cyan(), diag);
     }
 
     probe::merge_evidence(&mut contract, &evidence);
