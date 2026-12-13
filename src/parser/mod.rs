@@ -151,19 +151,30 @@ fn merge_continuation_lines(content: &str, escape: char) -> Vec<(usize, String)>
             current_line.clear();
         }
 
-        if let Some(without_escape) = trimmed.strip_suffix(escape) {
-            // Remove the trailing escape character and accumulate
+        // A trailing escape character continues the line onto the next — but
+        // only when it is not itself escaped by a preceding escape character.
+        // This mirrors BuildKit's continuation regex
+        // `([^esc])esc[ \t]*$|^esc[ \t]*$`: a doubled escape at end of line
+        // (`foo\\` under `\`, or "foo``" under a backtick directive) is a literal,
+        // so the line does not continue and the next instruction is kept intact.
+        let continuation = trimmed
+            .strip_suffix(escape)
+            .filter(|rest| !rest.ends_with(escape));
+
+        if let Some(without_escape) = continuation {
+            // Accumulate the segment with the trailing escape removed. BuildKit
+            // joins continuation lines directly, inserting no separator (so
+            // `echo foo\` + `bar` is `echo foobar`, not `echo foo bar`); only the
+            // leading whitespace of a continuation line is dropped.
             if in_continuation {
-                current_line.push(' ');
-                current_line.push_str(without_escape.trim());
+                current_line.push_str(without_escape.trim_start());
             } else {
                 current_line.push_str(without_escape);
             }
             in_continuation = true;
         } else {
             if in_continuation {
-                current_line.push(' ');
-                current_line.push_str(trimmed.trim());
+                current_line.push_str(trimmed.trim_start());
             } else {
                 current_line.push_str(trimmed);
             }
@@ -3181,6 +3192,53 @@ ENV B=2
             envs, 2,
             "backslash wrongly continued a line under backtick escape"
         );
+    }
+
+    #[test]
+    fn test_escaped_trailing_escape_does_not_continue() {
+        // A doubled escape at end of line is a literal escape character, not a
+        // line continuation (BuildKit `([^esc])esc[ \t]*$`). The following
+        // instruction must survive, for both the backtick and default escapes.
+        let backtick = "# escape=`\nFROM alpine\nENV NAME=hello``\nEXPOSE 8080\n";
+        let df = parse_dockerfile_content(backtick).unwrap();
+        assert!(
+            df.stages[0]
+                .instructions
+                .iter()
+                .any(|i| matches!(&i.instruction, Instruction::Expose(p) if p == &["8080"])),
+            "EXPOSE was swallowed by an escaped trailing backtick: {:?}",
+            df.stages[0].instructions
+        );
+
+        let backslash = "FROM alpine\nRUN echo done\\\\\nEXPOSE 8080\n";
+        let df = parse_dockerfile_content(backslash).unwrap();
+        assert!(
+            df.stages[0]
+                .instructions
+                .iter()
+                .any(|i| matches!(&i.instruction, Instruction::Expose(p) if p == &["8080"])),
+            "EXPOSE was swallowed by an escaped trailing backslash: {:?}",
+            df.stages[0].instructions
+        );
+    }
+
+    #[test]
+    fn test_continuation_joins_without_inserted_space() {
+        // BuildKit joins continuation lines directly, inserting no separator, so
+        // a token split across the escaped newline rejoins into one token.
+        let content = "FROM alpine\nRUN echo foo\\\nbar\n";
+        let runs = run_commands(content);
+        assert_eq!(runs.len(), 1);
+        assert_eq!(
+            runs[0], "echo foobar",
+            "continuation inserted a stray space"
+        );
+
+        // The leading whitespace of the continuation line is still dropped; the
+        // only separating space is the one that preceded the escape character.
+        let content2 = "FROM alpine\nRUN echo a && \\\n    echo b\n";
+        let runs2 = run_commands(content2);
+        assert_eq!(runs2[0], "echo a && echo b");
     }
 
     #[test]
