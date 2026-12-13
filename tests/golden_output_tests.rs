@@ -81,6 +81,15 @@ const CASES: &[Case] = &[
         fixture: "internal_base_stage.Dockerfile",
         profile: Profile::Standard,
     },
+    // windows_backtick: a `# escape=` ` Windows Dockerfile (#57). Pins that the
+    // backtick is honored as the escape character — backslashes in paths stay
+    // literal (`C:\app` is preserved, not mangled) and an instruction after a
+    // path that ends in `\` is not swallowed.
+    Case {
+        name: "windows_backtick",
+        fixture: "windows_backtick.Dockerfile",
+        profile: Profile::Standard,
+    },
 ];
 
 fn generate_case(case: &Case) -> generator::GeneratorOutput {
