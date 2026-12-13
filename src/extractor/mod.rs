@@ -36,9 +36,14 @@ pub fn extract_contract(
         None => return RuntimeContract::default(),
     };
 
+    // The active escape character (`\`, or `` ` `` under a `# escape=` directive)
+    // governs how shell-word arguments are decoded, so a Windows path like
+    // `C:\app` is not mangled under the backtick form.
+    let escape = dockerfile.escape;
+
     let mut resolver = VariableResolver::new();
     resolver.load_build_args(build_args, |k| policy.is_secret_key(k));
-    resolver.load_global_args(&dockerfile.global_args);
+    resolver.load_global_args(&dockerfile.global_args, escape);
 
     // Walk the internal `FROM <alias>` chain so the final stage inherits the base stage's ENV/etc.
     let chain = resolve_stage_chain(dockerfile, stage, &resolver);
@@ -76,7 +81,7 @@ pub fn extract_contract(
                         value: resolved,
                         unresolved,
                         secret,
-                    } = resolver.resolve_checked(&process_word(dir));
+                    } = resolver.resolve_checked(&process_word(dir, escape));
                     // `None` means unknown (unresolved, secret, or unknown base); never asserted.
                     let new_workdir = if unresolved {
                         contract.warnings.push(format!(
@@ -129,7 +134,7 @@ pub fn extract_contract(
                         value: resolved,
                         unresolved,
                         secret,
-                    } = resolver.resolve_checked(&process_word(user));
+                    } = resolver.resolve_checked(&process_word(user, escape));
                     fold_user = Some(FoldedUser {
                         raw: user.clone(),
                         resolved,
@@ -145,7 +150,7 @@ pub fn extract_contract(
                             value: resolved,
                             unresolved,
                             secret,
-                        } = resolver.resolve_checked(&process_word(raw_token));
+                        } = resolver.resolve_checked(&process_word(raw_token, escape));
                         if unresolved {
                             contract.warnings.push(format!(
                                 "EXPOSE '{}' contains an unresolved variable (no ARG/ENV default \
@@ -192,7 +197,7 @@ pub fn extract_contract(
                             value: resolved,
                             secret,
                             ..
-                        } = resolver.resolve_checked(&process_word(vol));
+                        } = resolver.resolve_checked(&process_word(vol, escape));
                         if secret {
                             contract.warnings.push(format!(
                                 "VOLUME '{vol}' uses a secret build arg; volume not recorded"
@@ -213,7 +218,7 @@ pub fn extract_contract(
                     } else {
                         match default.as_deref() {
                             Some(def) => {
-                                let resolved_def = resolver.resolve_checked(&process_word(def));
+                                let resolved_def = resolver.resolve_checked(&process_word(def, escape));
                                 if resolved_def.unresolved {
                                     // Leave the name undefined so later uses drop with a warning.
                                     if !resolver.is_locked(name) {
@@ -310,7 +315,7 @@ pub fn extract_contract(
                 } => {
                     // Only assert build-local copies (unknown for other stages) or absolute paths.
                     let full_dest =
-                        match resolve_dest_path(dest, &resolver, current_workdir.as_deref()) {
+                        match resolve_dest_path(dest, &resolver, current_workdir.as_deref(), escape) {
                             DestPath::Resolved(path) => path,
                             DestPath::UnresolvedVar => {
                                 contract.warnings.push(format!(
@@ -387,7 +392,7 @@ pub fn extract_contract(
                     chmod,
                 } => {
                     let full_dest =
-                        match resolve_dest_path(dest, &resolver, current_workdir.as_deref()) {
+                        match resolve_dest_path(dest, &resolver, current_workdir.as_deref(), escape) {
                             DestPath::Resolved(path) => path,
                             DestPath::UnresolvedVar => {
                                 contract.warnings.push(format!(
@@ -704,12 +709,13 @@ fn resolve_dest_path(
     dest: &str,
     resolver: &crate::parser::VariableResolver,
     current_workdir: Option<&str>,
+    escape: char,
 ) -> DestPath {
     let Resolution {
         value: resolved_dest,
         unresolved,
         secret,
-    } = resolver.resolve_checked(&process_word(dest));
+    } = resolver.resolve_checked(&process_word(dest, escape));
     if unresolved {
         return DestPath::UnresolvedVar;
     }
