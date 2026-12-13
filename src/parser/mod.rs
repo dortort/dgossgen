@@ -81,11 +81,13 @@ pub fn parse_dockerfile_content(content: &str) -> Result<Dockerfile> {
 /// The caller strips any leading UTF-8 BOM, so the first line reaches here bare.
 fn parse_escape_directive(content: &str) -> char {
     for line in content.lines() {
-        // A directive begins with `#` in the first column; BuildKit's directive
-        // regexp is anchored at `^#`, so a line with leading whitespace before
-        // `#` is an ordinary (indented) comment and ends the directive block.
-        // Only trailing `\r` from a CRLF ending is already removed by `lines()`.
-        let Some(body) = line.strip_prefix('#') else {
+        // BuildKit's `processLine` trims leading whitespace before directive
+        // detection runs (`trimLeadingWhitespace` → `DirectiveParser.ParseLine`),
+        // so an indented `   # escape=` is still honored. Trim the leading
+        // whitespace here too, then require a `#` prefix; a line that is not a
+        // `#`-comment (blank, instruction) ends the directive block. Trailing
+        // `\r` from a CRLF ending is already removed by `lines()`.
+        let Some(body) = line.trim_start().strip_prefix('#') else {
             break;
         };
         let Some((name, value)) = body.split_once('=') else {
@@ -3087,10 +3089,13 @@ USER root
         );
         // An invalid escape value leaves the default in place.
         assert_eq!(parse_escape_directive("# escape=@\nFROM alpine\n"), '\\');
-        // Leading whitespace before `#` makes it an ordinary (indented) comment,
-        // not a directive — BuildKit anchors the directive regexp at `^#`.
-        assert_eq!(parse_escape_directive("   # escape=`\nFROM alpine\n"), '\\');
-        assert_eq!(parse_escape_directive("\t# escape=`\nFROM alpine\n"), '\\');
+        // Leading whitespace before `#` is tolerated: BuildKit's processLine
+        // trims it before directive detection, so an indented directive is still
+        // honored.
+        assert_eq!(parse_escape_directive("   # escape=`\nFROM alpine\n"), '`');
+        assert_eq!(parse_escape_directive("\t# escape=`\nFROM alpine\n"), '`');
+        // An indented ordinary comment still ends the directive block.
+        assert_eq!(parse_escape_directive("   # a note\n# escape=`\n"), '\\');
     }
 
     #[test]
