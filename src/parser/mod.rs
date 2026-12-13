@@ -3032,4 +3032,136 @@ USER root
         assert_eq!(runs.len(), 1);
         assert!(runs[0].contains("apk add --no-cache nginx"));
     }
+
+    // --- `# escape=` parser directive (#57) ---------------------------------
+
+    #[test]
+    fn test_parse_escape_directive_default_and_backtick() {
+        // No directive: the default backslash escape.
+        assert_eq!(parse_escape_directive("FROM alpine\n"), '\\');
+        // The backtick form, with and without surrounding whitespace.
+        assert_eq!(parse_escape_directive("# escape=`\nFROM alpine\n"), '`');
+        assert_eq!(parse_escape_directive("#escape=`\n"), '`');
+        assert_eq!(parse_escape_directive("#  escape = `  \n"), '`');
+        // An explicit backslash directive is honored (and is the default).
+        assert_eq!(parse_escape_directive("# escape=\\\nFROM alpine\n"), '\\');
+        // The directive name is case-insensitive.
+        assert_eq!(parse_escape_directive("# ESCAPE=`\n"), '`');
+    }
+
+    #[test]
+    fn test_parse_escape_directive_only_at_top() {
+        // A blank line before the directive ends the directive block, so the
+        // `escape` is not honored (matching Docker) — stays at the default.
+        assert_eq!(parse_escape_directive("\n# escape=`\nFROM alpine\n"), '\\');
+        // An ordinary comment before it ends the block too.
+        assert_eq!(
+            parse_escape_directive("# a note\n# escape=`\nFROM alpine\n"),
+            '\\'
+        );
+        // A builder instruction before it ends the block.
+        assert_eq!(parse_escape_directive("FROM alpine\n# escape=`\n"), '\\');
+        // A `syntax` directive may precede `escape` in the block.
+        assert_eq!(
+            parse_escape_directive("# syntax=docker/dockerfile:1\n# escape=`\nFROM alpine\n"),
+            '`'
+        );
+        // An invalid escape value leaves the default in place.
+        assert_eq!(parse_escape_directive("# escape=@\nFROM alpine\n"), '\\');
+    }
+
+    #[test]
+    fn test_backtick_escape_continuation_and_trailing_backslash() {
+        // Under a backtick escape, a backtick continues the line and a trailing
+        // backslash does NOT — so a Windows path ending in `\` keeps the next
+        // instruction intact (the swallowed-EXPOSE bug from #57).
+        let content = "\
+# escape=`
+FROM mcr.microsoft.com/windows/servercore:ltsc2022
+WORKDIR C:\\app\\
+EXPOSE 8080
+RUN powershell -Command `
+    Write-Host building
+";
+        let df = parse_dockerfile_content(content).unwrap();
+        assert_eq!(df.escape, '`');
+        let insts = &df.stages[0].instructions;
+
+        // WORKDIR keeps its literal trailing backslash and does not swallow EXPOSE.
+        let workdir = insts.iter().find_map(|i| match &i.instruction {
+            Instruction::Workdir(d) => Some(d.clone()),
+            _ => None,
+        });
+        assert_eq!(workdir.as_deref(), Some("C:\\app\\"));
+
+        // EXPOSE 8080 survived as its own instruction.
+        assert!(
+            insts
+                .iter()
+                .any(|i| matches!(&i.instruction, Instruction::Expose(p) if p == &["8080"])),
+            "EXPOSE after a trailing-backslash WORKDIR was swallowed: {insts:?}"
+        );
+
+        // The backtick continuation merged the two RUN physical lines into one.
+        let runs: Vec<String> = insts
+            .iter()
+            .filter_map(|i| match &i.instruction {
+                Instruction::Run(cmd) => Some(cmd.to_string_lossy()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(runs.len(), 1);
+        assert!(
+            runs[0].contains("powershell -Command") && runs[0].contains("Write-Host building"),
+            "backtick continuation was not merged: {}",
+            runs[0]
+        );
+    }
+
+    #[test]
+    fn test_backslash_in_continuation_position_is_literal_under_backtick() {
+        // With the default escape a trailing backslash continues the line; under
+        // a backtick escape the very same Dockerfile must not continue it.
+        let content = "\
+# escape=`
+FROM alpine
+ENV A=1\\
+ENV B=2
+";
+        let df = parse_dockerfile_content(content).unwrap();
+        // Two separate ENV instructions: the `\` did not join them.
+        let envs = df.stages[0]
+            .instructions
+            .iter()
+            .filter(|i| matches!(i.instruction, Instruction::Env(_)))
+            .count();
+        assert_eq!(
+            envs, 2,
+            "backslash wrongly continued a line under backtick escape"
+        );
+    }
+
+    #[test]
+    fn test_parse_env_value_honors_escape_char() {
+        // Default escape: backslash escapes inside and outside quotes.
+        assert_eq!(
+            parse_env_value("Rex\\ Dog", '\\'),
+            ("Rex Dog".to_string(), "")
+        );
+        // Backtick escape: the backslash is now a literal, so a Windows path is
+        // preserved; the backtick escapes instead.
+        assert_eq!(
+            parse_env_value("C:\\app\\config", '`'),
+            ("C:\\app\\config".to_string(), "")
+        );
+        assert_eq!(
+            parse_env_value("Rex` Dog", '`'),
+            ("Rex Dog".to_string(), "")
+        );
+        // Double-quoted under backtick escape: backslashes are literal.
+        assert_eq!(
+            parse_env_value("\"C:\\app\"", '`'),
+            ("C:\\app".to_string(), "")
+        );
+    }
 }

@@ -218,7 +218,8 @@ pub fn extract_contract(
                     } else {
                         match default.as_deref() {
                             Some(def) => {
-                                let resolved_def = resolver.resolve_checked(&process_word(def, escape));
+                                let resolved_def =
+                                    resolver.resolve_checked(&process_word(def, escape));
                                 if resolved_def.unresolved {
                                     // Leave the name undefined so later uses drop with a warning.
                                     if !resolver.is_locked(name) {
@@ -314,31 +315,35 @@ pub fn extract_contract(
                     chmod,
                 } => {
                     // Only assert build-local copies (unknown for other stages) or absolute paths.
-                    let full_dest =
-                        match resolve_dest_path(dest, &resolver, current_workdir.as_deref(), escape) {
-                            DestPath::Resolved(path) => path,
-                            DestPath::UnresolvedVar => {
-                                contract.warnings.push(format!(
-                                    "COPY destination '{dest}' contains an unresolved variable \
+                    let full_dest = match resolve_dest_path(
+                        dest,
+                        &resolver,
+                        current_workdir.as_deref(),
+                        escape,
+                    ) {
+                        DestPath::Resolved(path) => path,
+                        DestPath::UnresolvedVar => {
+                            contract.warnings.push(format!(
+                                "COPY destination '{dest}' contains an unresolved variable \
                                      (no ARG/ENV default in scope); no file assertion generated"
-                                ));
-                                continue;
-                            }
-                            DestPath::UnknownWorkdir => {
-                                contract.warnings.push(format!(
-                                    "COPY destination '{dest}' is relative to a working directory \
+                            ));
+                            continue;
+                        }
+                        DestPath::UnknownWorkdir => {
+                            contract.warnings.push(format!(
+                                "COPY destination '{dest}' is relative to a working directory \
                                      that could not be resolved; no file assertion generated"
-                                ));
-                                continue;
-                            }
-                            DestPath::Secret => {
-                                contract.warnings.push(format!(
-                                    "COPY destination '{dest}' uses a secret build arg; no file \
+                            ));
+                            continue;
+                        }
+                        DestPath::Secret => {
+                            contract.warnings.push(format!(
+                                "COPY destination '{dest}' uses a secret build arg; no file \
                                      assertion generated"
-                                ));
-                                continue;
-                            }
-                        };
+                            ));
+                            continue;
+                        }
+                    };
 
                     let confidence = Confidence::Medium;
 
@@ -391,31 +396,35 @@ pub fn extract_contract(
                     dest,
                     chmod,
                 } => {
-                    let full_dest =
-                        match resolve_dest_path(dest, &resolver, current_workdir.as_deref(), escape) {
-                            DestPath::Resolved(path) => path,
-                            DestPath::UnresolvedVar => {
-                                contract.warnings.push(format!(
-                                    "ADD destination '{dest}' contains an unresolved variable \
+                    let full_dest = match resolve_dest_path(
+                        dest,
+                        &resolver,
+                        current_workdir.as_deref(),
+                        escape,
+                    ) {
+                        DestPath::Resolved(path) => path,
+                        DestPath::UnresolvedVar => {
+                            contract.warnings.push(format!(
+                                "ADD destination '{dest}' contains an unresolved variable \
                                      (no ARG/ENV default in scope); no file assertion generated"
-                                ));
-                                continue;
-                            }
-                            DestPath::UnknownWorkdir => {
-                                contract.warnings.push(format!(
-                                    "ADD destination '{dest}' is relative to a working directory \
+                            ));
+                            continue;
+                        }
+                        DestPath::UnknownWorkdir => {
+                            contract.warnings.push(format!(
+                                "ADD destination '{dest}' is relative to a working directory \
                                      that could not be resolved; no file assertion generated"
-                                ));
-                                continue;
-                            }
-                            DestPath::Secret => {
-                                contract.warnings.push(format!(
-                                    "ADD destination '{dest}' uses a secret build arg; no file \
+                            ));
+                            continue;
+                        }
+                        DestPath::Secret => {
+                            contract.warnings.push(format!(
+                                "ADD destination '{dest}' uses a secret build arg; no file \
                                      assertion generated"
-                                ));
-                                continue;
-                            }
-                        };
+                            ));
+                            continue;
+                        }
+                    };
 
                     contract.assertions.push(ContractAssertion::new(
                         AssertionKind::FileExists {
@@ -981,6 +990,36 @@ CMD ["node", "server.js"]
             let contract = extract_contract(&df, None, &[], &PolicyConfig::default());
             assert_eq!(contract.workdir.as_deref(), Some(expected), "WORKDIR {dir}");
         }
+    }
+
+    #[test]
+    fn test_backtick_escape_preserves_windows_paths() {
+        // With `# escape=` `, a backslash is a literal path separator, so a
+        // Windows WORKDIR keeps its backslashes (with the default escape the
+        // `\a` would be eaten, yielding `C:app`). The trailing-backslash COPY
+        // dest must not swallow the EXPOSE that follows (#57).
+        let content = "\
+# escape=`
+FROM mcr.microsoft.com/windows/servercore:ltsc2022
+WORKDIR C:\\app
+COPY server.exe C:\\dest\\
+EXPOSE 8080
+";
+        let df = parse_dockerfile_content(content).unwrap();
+        assert_eq!(df.escape, '`');
+        let contract = extract_contract(&df, None, &[], &PolicyConfig::default());
+
+        // Backslashes preserved in the resolved WORKDIR path.
+        assert_eq!(contract.workdir.as_deref(), Some("/C:\\app"));
+        // EXPOSE survived the trailing-backslash COPY line.
+        assert!(
+            contract
+                .exposed_ports
+                .iter()
+                .any(|p| p.port == 8080 && p.protocol == Protocol::Tcp),
+            "EXPOSE 8080 was swallowed by the trailing backslash: {:?}",
+            contract.exposed_ports
+        );
     }
 
     #[test]

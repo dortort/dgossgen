@@ -665,6 +665,38 @@ mod tests {
     }
 
     #[test]
+    fn test_process_word_backtick_escape_keeps_backslashes_literal() {
+        // Under a `# escape=` ` directive the escape character is the backtick, so
+        // a backslash is an ordinary literal — a Windows path survives intact
+        // instead of being mangled (`C:\app` would become `C:app` with `\`).
+        assert_eq!(super::process_word("C:\\app\\bin", '`'), "C:\\app\\bin");
+        // The backtick now escapes: `` `$ `` is a literal `$` (marker), and
+        // `` `x `` drops the backtick.
+        let resolver = VariableResolver::new();
+        assert_eq!(
+            resolver.resolve_checked(&super::process_word("C:\\opt\\`$MISSING", '`')),
+            Resolution {
+                value: "C:\\opt\\$MISSING".to_string(),
+                unresolved: false,
+                secret: false,
+            }
+        );
+        // A live `$VAR` still expands under backtick escape.
+        let mut resolver = VariableResolver::new();
+        resolver.vars.insert("V".to_string(), "x".to_string());
+        assert_eq!(resolver.resolve(&super::process_word("a\\$V", '`')), "a\\x");
+    }
+
+    #[test]
+    fn test_process_word_backtick_escape_in_double_quotes() {
+        // Inside double quotes under a backtick escape, the backtick escapes `"`
+        // and itself; the backslash stays literal.
+        assert_eq!(super::process_word("\"C:\\app\"", '`'), "C:\\app");
+        assert_eq!(super::process_word("\"a`\"b\"", '`'), "a\"b");
+        assert_eq!(super::process_word("\"a``b\"", '`'), "a`b");
+    }
+
+    #[test]
     fn test_build_arg_not_in_scope_before_its_arg_declaration() {
         let mut resolver = VariableResolver::new();
         resolver.load_build_args(&[("DIR".to_string(), "child".to_string())], |_| false);
@@ -697,10 +729,13 @@ mod tests {
     fn test_global_build_arg_enters_scope_at_global_arg() {
         let mut resolver = VariableResolver::new();
         resolver.load_build_args(&[("TAG".to_string(), "3.18".to_string())], |_| false);
-        resolver.load_global_args(&[ArgInstruction {
-            name: "TAG".to_string(),
-            default: Some("latest".to_string()),
-        }], '\\');
+        resolver.load_global_args(
+            &[ArgInstruction {
+                name: "TAG".to_string(),
+                default: Some("latest".to_string()),
+            }],
+            '\\',
+        );
         // A global ARG resolves for a FROM line (global scope)...
         assert_eq!(resolver.resolve_image("alpine:$TAG").value, "alpine:3.18");
         // ...but not inside a stage body without a redeclaration.
@@ -712,10 +747,13 @@ mod tests {
     #[test]
     fn test_global_arg_not_visible_in_stage_body_without_redeclaration() {
         let mut resolver = VariableResolver::new();
-        resolver.load_global_args(&[ArgInstruction {
-            name: "APP_DIR".to_string(),
-            default: Some("/srv/app".to_string()),
-        }], '\\');
+        resolver.load_global_args(
+            &[ArgInstruction {
+                name: "APP_DIR".to_string(),
+                default: Some("/srv/app".to_string()),
+            }],
+            '\\',
+        );
         // FROM scope sees it; stage-body scope does not.
         assert_eq!(resolver.resolve_image("$APP_DIR").value, "/srv/app");
         let stage = resolver.resolve_checked("$APP_DIR");
@@ -726,10 +764,13 @@ mod tests {
     #[test]
     fn test_bare_stage_arg_pulls_global_value_into_stage_scope() {
         let mut resolver = VariableResolver::new();
-        resolver.load_global_args(&[ArgInstruction {
-            name: "APP_DIR".to_string(),
-            default: Some("/srv/app".to_string()),
-        }], '\\');
+        resolver.load_global_args(
+            &[ArgInstruction {
+                name: "APP_DIR".to_string(),
+                default: Some("/srv/app".to_string()),
+            }],
+            '\\',
+        );
         resolver.declare_arg("APP_DIR", None, false);
         assert_eq!(resolver.resolve("$APP_DIR"), "/srv/app");
     }
@@ -738,10 +779,13 @@ mod tests {
     fn test_bare_stage_arg_prefers_global_over_parent_inherited() {
         // BuildKit: a bare `ARG NAME` takes the global value over a parent's.
         let mut resolver = VariableResolver::new();
-        resolver.load_global_args(&[ArgInstruction {
-            name: "V".to_string(),
-            default: Some("global".to_string()),
-        }], '\\');
+        resolver.load_global_args(
+            &[ArgInstruction {
+                name: "V".to_string(),
+                default: Some("global".to_string()),
+            }],
+            '\\',
+        );
         // A parent stage bound its own value for V (inherited down the chain).
         resolver.declare_arg("V", Some("parent"), false);
         assert_eq!(resolver.resolve("$V"), "parent");
@@ -762,10 +806,13 @@ mod tests {
     fn test_defaulted_stage_arg_ignores_global_value() {
         // A stage `ARG NAME=default` uses its own default, not the global value.
         let mut resolver = VariableResolver::new();
-        resolver.load_global_args(&[ArgInstruction {
-            name: "V".to_string(),
-            default: Some("global".to_string()),
-        }], '\\');
+        resolver.load_global_args(
+            &[ArgInstruction {
+                name: "V".to_string(),
+                default: Some("global".to_string()),
+            }],
+            '\\',
+        );
         resolver.declare_arg("V", Some("stage"), false);
         assert_eq!(resolver.resolve("$V"), "stage");
     }
@@ -776,10 +823,13 @@ mod tests {
         resolver.load_build_args(&[("DB_PASSWORD".to_string(), "s3cr3t".to_string())], |k| {
             k.contains("PASSWORD")
         });
-        resolver.load_global_args(&[ArgInstruction {
-            name: "DB_PASSWORD".to_string(),
-            default: None,
-        }], '\\');
+        resolver.load_global_args(
+            &[ArgInstruction {
+                name: "DB_PASSWORD".to_string(),
+                default: None,
+            }],
+            '\\',
+        );
         // Not yet visible in a stage body.
         assert!(resolver.resolve_checked("$DB_PASSWORD").unresolved);
         // A bare redeclaration pulls the global value in, keeping its secret taint.
@@ -1047,16 +1097,19 @@ mod tests {
     #[test]
     fn test_global_arg_redeclared_unresolvable_clears_secret_taint() {
         let mut resolver = resolver_with_secret_build_arg();
-        resolver.load_global_args(&[
-            ArgInstruction {
-                name: "G".to_string(),
-                default: Some("/srv/$DB_PASSWORD".to_string()),
-            },
-            ArgInstruction {
-                name: "G".to_string(),
-                default: Some("$UNDEFINED".to_string()),
-            },
-        ], '\\');
+        resolver.load_global_args(
+            &[
+                ArgInstruction {
+                    name: "G".to_string(),
+                    default: Some("/srv/$DB_PASSWORD".to_string()),
+                },
+                ArgInstruction {
+                    name: "G".to_string(),
+                    default: Some("$UNDEFINED".to_string()),
+                },
+            ],
+            '\\',
+        );
         let resolved = resolver.resolve_checked("${G:-/fallback}");
         assert_eq!(resolved.value, "/fallback");
         assert!(!resolved.secret);
@@ -1077,10 +1130,13 @@ mod tests {
 
         let mut global = VariableResolver::new();
         global.load_build_args(&secret_args, is_secret);
-        global.load_global_args(&[ArgInstruction {
-            name: "DB_PASSWORD".to_string(),
-            default: None,
-        }], '\\');
+        global.load_global_args(
+            &[ArgInstruction {
+                name: "DB_PASSWORD".to_string(),
+                default: None,
+            }],
+            '\\',
+        );
         global.declare_arg("DB_PASSWORD", None, false);
         assert!(global.resolve_checked("$DB_PASSWORD").secret);
         assert!(global.resolve_image("alpine:$TARGETARCH").secret);

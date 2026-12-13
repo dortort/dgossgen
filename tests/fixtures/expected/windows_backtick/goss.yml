@@ -1,0 +1,9 @@
+file:
+  # derived from WORKDIR C:\app; confidence: high
+  "/C:\\app":
+    exists: true
+    filetype: directory
+process:
+  # derived from ENTRYPOINT server.exe; confidence: medium
+  server.exe:
+    running: true
