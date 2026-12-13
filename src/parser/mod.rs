@@ -165,21 +165,17 @@ fn merge_continuation_lines(content: &str, escape: char) -> Vec<(usize, String)>
 
         if let Some(without_escape) = continuation {
             // Accumulate the segment with the trailing escape removed. BuildKit
-            // joins continuation lines directly, inserting no separator (so
-            // `echo foo\` + `bar` is `echo foobar`, not `echo foo bar`); only the
-            // leading whitespace of a continuation line is dropped.
-            if in_continuation {
-                current_line.push_str(without_escape.trim_start());
-            } else {
-                current_line.push_str(without_escape);
-            }
+            // joins continuation segments verbatim: no inserted separator and no
+            // trimming of a continuation line's leading whitespace (it calls
+            // `processLine` with `stripLeftWhitespace=false`). So a token split
+            // directly across the escaped newline rejoins (`echo foo\` + `bar` →
+            // `echo foobar`), while tokens separated only by the next line's
+            // indentation stay separate (`EXPOSE 80\` + `    443` →
+            // `EXPOSE 80    443`, i.e. two ports).
+            current_line.push_str(without_escape);
             in_continuation = true;
         } else {
-            if in_continuation {
-                current_line.push_str(trimmed.trim_start());
-            } else {
-                current_line.push_str(trimmed);
-            }
+            current_line.push_str(trimmed);
             in_continuation = false;
             let merged = current_line.trim().to_string();
             if !merged.is_empty() {
@@ -3228,22 +3224,30 @@ ENV B=2
     }
 
     #[test]
-    fn test_continuation_joins_without_inserted_space() {
-        // BuildKit joins continuation lines directly, inserting no separator, so
-        // a token split across the escaped newline rejoins into one token.
-        let content = "FROM alpine\nRUN echo foo\\\nbar\n";
-        let runs = run_commands(content);
+    fn test_continuation_joins_verbatim_no_inserted_space() {
+        // BuildKit joins continuation segments verbatim: no inserted separator,
+        // so a token split directly across the escaped newline rejoins.
+        let runs = run_commands("FROM alpine\nRUN echo foo\\\nbar\n");
         assert_eq!(runs.len(), 1);
         assert_eq!(
             runs[0], "echo foobar",
             "continuation inserted a stray space"
         );
 
-        // The leading whitespace of the continuation line is still dropped; the
-        // only separating space is the one that preceded the escape character.
-        let content2 = "FROM alpine\nRUN echo a && \\\n    echo b\n";
-        let runs2 = run_commands(content2);
-        assert_eq!(runs2[0], "echo a && echo b");
+        // A continuation line's leading whitespace is preserved (BuildKit joins
+        // with stripLeftWhitespace=false), so tokens separated only by the next
+        // line's indentation stay separate — `EXPOSE 80\` + `    443` is two
+        // ports, not the single token `80443`.
+        let df = parse_dockerfile_content("FROM alpine\nEXPOSE 80\\\n    443\n").unwrap();
+        let ports = df.stages[0]
+            .instructions
+            .iter()
+            .find_map(|i| match &i.instruction {
+                Instruction::Expose(p) => Some(p.clone()),
+                _ => None,
+            })
+            .expect("EXPOSE instruction");
+        assert_eq!(ports, vec!["80".to_string(), "443".to_string()]);
     }
 
     #[test]
