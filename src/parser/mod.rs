@@ -51,6 +51,11 @@ const DEFAULT_ESCAPE: char = '\\';
 
 /// Parse Dockerfile content string into a structured Dockerfile.
 pub fn parse_dockerfile_content(content: &str) -> Result<Dockerfile> {
+    // Docker/BuildKit discards a leading UTF-8 BOM from the first line before
+    // parsing (`discardBOM`); Windows editors commonly emit one. Strip it so the
+    // first line's parser directive (`# escape=`) and instruction are recognized
+    // rather than hidden behind the BOM byte.
+    let content = content.strip_prefix('\u{feff}').unwrap_or(content);
     let escape = parse_escape_directive(content);
     let raw_instructions = parse_raw_instructions(content, escape)?;
     let (global_args, stages) = build_stages(raw_instructions)?;
@@ -72,12 +77,15 @@ pub fn parse_dockerfile_content(content: &str) -> Result<Dockerfile> {
 /// escape character; any other value, or the absence of the directive, leaves it
 /// at the default `\`. A `syntax`/`check` directive in the block is skipped over
 /// so an `escape` directive after it is still honored.
+///
+/// The caller strips any leading UTF-8 BOM, so the first line reaches here bare.
 fn parse_escape_directive(content: &str) -> char {
     for line in content.lines() {
-        let trimmed = line.trim();
-        // A directive is a `#`-comment of the form `# name = value`. The first
-        // line that is not such a directive ends the directive block.
-        let Some(body) = trimmed.strip_prefix('#') else {
+        // A directive begins with `#` in the first column; BuildKit's directive
+        // regexp is anchored at `^#`, so a line with leading whitespace before
+        // `#` is an ordinary (indented) comment and ends the directive block.
+        // Only trailing `\r` from a CRLF ending is already removed by `lines()`.
+        let Some(body) = line.strip_prefix('#') else {
             break;
         };
         let Some((name, value)) = body.split_once('=') else {
@@ -3068,6 +3076,40 @@ USER root
         );
         // An invalid escape value leaves the default in place.
         assert_eq!(parse_escape_directive("# escape=@\nFROM alpine\n"), '\\');
+        // Leading whitespace before `#` makes it an ordinary (indented) comment,
+        // not a directive — BuildKit anchors the directive regexp at `^#`.
+        assert_eq!(parse_escape_directive("   # escape=`\nFROM alpine\n"), '\\');
+        assert_eq!(parse_escape_directive("\t# escape=`\nFROM alpine\n"), '\\');
+    }
+
+    #[test]
+    fn test_escape_directive_after_leading_bom_is_honored() {
+        // Windows editors commonly prepend a UTF-8 BOM. Docker's `discardBOM`
+        // strips it from the first line before parsing, so the directive on that
+        // line must still be honored and the first instruction must still parse.
+        let content = "\u{feff}# escape=`\nFROM alpine\nWORKDIR C:\\app\n";
+        let df = parse_dockerfile_content(content).unwrap();
+        assert_eq!(df.escape, '`');
+        // The BOM'd first line did not hide the directive, and FROM parsed.
+        assert_eq!(df.stages.len(), 1);
+        assert_eq!(df.stages[0].image, "alpine");
+        let workdir = df.stages[0]
+            .instructions
+            .iter()
+            .find_map(|i| match &i.instruction {
+                Instruction::Workdir(d) => Some(d.clone()),
+                _ => None,
+            });
+        // Under the honored backtick escape the backslash stays literal.
+        assert_eq!(workdir.as_deref(), Some("C:\\app"));
+    }
+
+    #[test]
+    fn test_leading_bom_before_from_still_parses() {
+        // A BOM directly before an instruction (no directive) must not hide it.
+        let df = parse_dockerfile_content("\u{feff}FROM alpine\nEXPOSE 80\n").unwrap();
+        assert_eq!(df.stages.len(), 1);
+        assert_eq!(df.stages[0].image, "alpine");
     }
 
     #[test]
