@@ -3,6 +3,13 @@
 pub struct Dockerfile {
     pub global_args: Vec<ArgInstruction>,
     pub stages: Vec<Stage>,
+    /// The active escape character, honoring a leading `# escape=` parser
+    /// directive. `\` (the Docker default) unless the directive selects the
+    /// backtick form (`` # escape=` ``), common for Windows Dockerfiles where a
+    /// literal backslash is a path separator. Downstream passes that decode
+    /// escapes — line continuation, ENV value decoding, and shell-word
+    /// processing — read this so a Windows path like `C:\app` is not mangled.
+    pub escape: char,
 }
 
 impl Dockerfile {

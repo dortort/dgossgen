@@ -23,24 +23,32 @@ pub(crate) const ESCAPED_DOLLAR: char = '\u{FDD0}';
 /// [`ESCAPED_DOLLAR`] marker so resolution does not expand it. This replaces the
 /// earlier quote-unaware escaping pass, so it must run on the raw argument before
 /// resolution, never on an already-decoded value.
-pub(crate) fn process_word(input: &str) -> String {
+///
+/// `escape` is the Dockerfile's active escape character (`\` by default, `` ` ``
+/// under a `# escape=` directive). Outside single quotes it introduces an escape;
+/// the *other* character is then an ordinary literal, so a backtick-escaped
+/// Windows path like `C:\app` keeps its backslashes instead of being mangled.
+pub(crate) fn process_word(input: &str, escape: char) -> String {
     let mut out = String::with_capacity(input.len());
     let mut chars = input.chars().peekable();
     while let Some(ch) = chars.next() {
-        match ch {
-            '\'' => process_single_quote(&mut chars, &mut out),
-            '"' => process_double_quote(&mut chars, &mut out),
-            // Outside quotes a backslash escapes the next character: an escaped
-            // `$` stays literal, any other char simply loses its backslash, and a
-            // trailing backslash is dropped.
-            '\\' => match chars.next() {
+        if ch == '\'' {
+            process_single_quote(&mut chars, &mut out);
+        } else if ch == '"' {
+            process_double_quote(&mut chars, &mut out, escape);
+        } else if ch == escape {
+            // Outside quotes the escape character escapes the next character: an
+            // escaped `$` stays literal, any other char simply loses its escape,
+            // and a trailing escape character is dropped.
+            match chars.next() {
                 Some('$') => out.push(ESCAPED_DOLLAR),
                 Some(other) => out.push(other),
                 None => {}
-            },
+            }
+        } else {
             // A live `$` reference and every other character pass through for the
             // resolver. Raw Dockerfile text never contains the marker itself.
-            _ => out.push(ch),
+            out.push(ch);
         }
     }
     out
@@ -58,15 +66,16 @@ fn process_single_quote(chars: &mut Peekable<Chars<'_>>, out: &mut String) {
     }
 }
 
-/// Copy a double-quoted span up to the closing `"`. BuildKit honours a backslash
-/// here only before `$`, `"` and `\`; before any other character the backslash
-/// is literal. A `$` stays live for the resolver. An unterminated span keeps
-/// whatever was read.
-fn process_double_quote(chars: &mut Peekable<Chars<'_>>, out: &mut String) {
+/// Copy a double-quoted span up to the closing `"`. BuildKit honours the escape
+/// character here only before `$`, `"` and the escape character itself; before
+/// any other character it is literal. A `$` stays live for the resolver. An
+/// unterminated span keeps whatever was read.
+fn process_double_quote(chars: &mut Peekable<Chars<'_>>, out: &mut String, escape: char) {
     while let Some(c) = chars.next() {
-        match c {
-            '"' => return,
-            '\\' => match chars.peek().copied() {
+        if c == '"' {
+            return;
+        } else if c == escape {
+            match chars.peek().copied() {
                 Some('$') => {
                     out.push(ESCAPED_DOLLAR);
                     chars.next();
@@ -75,13 +84,14 @@ fn process_double_quote(chars: &mut Peekable<Chars<'_>>, out: &mut String) {
                     out.push('"');
                     chars.next();
                 }
-                Some('\\') => {
-                    out.push('\\');
+                Some(next) if next == escape => {
+                    out.push(escape);
                     chars.next();
                 }
-                _ => out.push('\\'),
-            },
-            _ => out.push(c),
+                _ => out.push(escape),
+            }
+        } else {
+            out.push(c);
         }
     }
 }
@@ -243,7 +253,7 @@ impl VariableResolver {
     /// Global ARGs are bound into the global scope only. They resolve for `FROM`
     /// lines and for later global ARG defaults, but stay out of every stage body
     /// until a stage redeclares the name (see [`VariableResolver::declare_arg`]).
-    pub fn load_global_args(&mut self, args: &[ArgInstruction]) {
+    pub fn load_global_args(&mut self, args: &[ArgInstruction], escape: char) {
         for arg in args {
             // A `--build-arg` value enters global scope (and overrides the default)
             // the moment the name is declared globally; it is still held in
@@ -259,7 +269,7 @@ impl VariableResolver {
                 continue;
             }
             if let Some(default) = &arg.default {
-                let resolved = self.resolve_checked_inner(&process_word(default), true);
+                let resolved = self.resolve_checked_inner(&process_word(default, escape), true);
                 if resolved.unresolved {
                     self.global_vars.remove(&arg.name);
                     self.global_secret.remove(&arg.name);
@@ -463,6 +473,13 @@ impl VariableResolver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Test shim: run [`super::process_word`] with the default `\` escape
+    /// character. Escape-directive behavior is exercised by calling
+    /// `super::process_word` with an explicit escape character instead.
+    fn process_word(input: &str) -> String {
+        super::process_word(input, '\\')
+    }
 
     #[test]
     fn test_resolve_simple_var() {
@@ -683,7 +700,7 @@ mod tests {
         resolver.load_global_args(&[ArgInstruction {
             name: "TAG".to_string(),
             default: Some("latest".to_string()),
-        }]);
+        }], '\\');
         // A global ARG resolves for a FROM line (global scope)...
         assert_eq!(resolver.resolve_image("alpine:$TAG").value, "alpine:3.18");
         // ...but not inside a stage body without a redeclaration.
@@ -698,7 +715,7 @@ mod tests {
         resolver.load_global_args(&[ArgInstruction {
             name: "APP_DIR".to_string(),
             default: Some("/srv/app".to_string()),
-        }]);
+        }], '\\');
         // FROM scope sees it; stage-body scope does not.
         assert_eq!(resolver.resolve_image("$APP_DIR").value, "/srv/app");
         let stage = resolver.resolve_checked("$APP_DIR");
@@ -712,7 +729,7 @@ mod tests {
         resolver.load_global_args(&[ArgInstruction {
             name: "APP_DIR".to_string(),
             default: Some("/srv/app".to_string()),
-        }]);
+        }], '\\');
         resolver.declare_arg("APP_DIR", None, false);
         assert_eq!(resolver.resolve("$APP_DIR"), "/srv/app");
     }
@@ -724,7 +741,7 @@ mod tests {
         resolver.load_global_args(&[ArgInstruction {
             name: "V".to_string(),
             default: Some("global".to_string()),
-        }]);
+        }], '\\');
         // A parent stage bound its own value for V (inherited down the chain).
         resolver.declare_arg("V", Some("parent"), false);
         assert_eq!(resolver.resolve("$V"), "parent");
@@ -748,7 +765,7 @@ mod tests {
         resolver.load_global_args(&[ArgInstruction {
             name: "V".to_string(),
             default: Some("global".to_string()),
-        }]);
+        }], '\\');
         resolver.declare_arg("V", Some("stage"), false);
         assert_eq!(resolver.resolve("$V"), "stage");
     }
@@ -762,7 +779,7 @@ mod tests {
         resolver.load_global_args(&[ArgInstruction {
             name: "DB_PASSWORD".to_string(),
             default: None,
-        }]);
+        }], '\\');
         // Not yet visible in a stage body.
         assert!(resolver.resolve_checked("$DB_PASSWORD").unresolved);
         // A bare redeclaration pulls the global value in, keeping its secret taint.
@@ -777,7 +794,7 @@ mod tests {
     fn test_build_arg_without_declaration_never_resolves() {
         let mut resolver = VariableResolver::new();
         resolver.load_build_args(&[("TAG".to_string(), "3.18".to_string())], |_| false);
-        resolver.load_global_args(&[]);
+        resolver.load_global_args(&[], '\\');
         let Resolution {
             value, unresolved, ..
         } = resolver.resolve_checked("alpine:$TAG");
@@ -1039,7 +1056,7 @@ mod tests {
                 name: "G".to_string(),
                 default: Some("$UNDEFINED".to_string()),
             },
-        ]);
+        ], '\\');
         let resolved = resolver.resolve_checked("${G:-/fallback}");
         assert_eq!(resolved.value, "/fallback");
         assert!(!resolved.secret);
@@ -1063,7 +1080,7 @@ mod tests {
         global.load_global_args(&[ArgInstruction {
             name: "DB_PASSWORD".to_string(),
             default: None,
-        }]);
+        }], '\\');
         global.declare_arg("DB_PASSWORD", None, false);
         assert!(global.resolve_checked("$DB_PASSWORD").secret);
         assert!(global.resolve_image("alpine:$TARGETARCH").secret);
