@@ -548,7 +548,14 @@ fn cmd_lint(file: PathBuf, wait_file: Option<PathBuf>, format: LintFormat) -> Re
             .join("goss_wait.yml");
         if wait_path.exists() {
             let wait_content = std::fs::read_to_string(&wait_path)?;
-            lint::lint_goss_content(&wait_content, "goss_wait.yml", &mut issues);
+            // Label findings with the real path (not a bare "goss_wait.yml") so
+            // the JSON `file` field a CI annotator consumes is accurate when the
+            // suite lives in a subdirectory, matching the --wait-file branch.
+            lint::lint_goss_content(
+                &wait_content,
+                wait_path.to_str().unwrap_or("goss_wait.yml"),
+                &mut issues,
+            );
         }
     }
 
