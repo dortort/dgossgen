@@ -215,8 +215,9 @@ fn test_lint_auto_detects_adjacent_wait_file() {
         .arg(goss.to_str().unwrap())
         .assert()
         .code(2)
-        // The finding is labelled with the wait file and its 1-based line.
-        .stdout(predicates::str::contains("[goss_wait.yml:2]"))
+        // The finding is labelled with the auto-detected wait file's real path
+        // (not a bare filename) and its 1-based line.
+        .stdout(predicates::str::contains("goss_wait.yml:2]"))
         .stdout(predicates::str::contains(
             "Command 'wait' has no timeout (may hang)",
         ));
@@ -556,6 +557,13 @@ fn test_lint_json_format_is_machine_readable() {
             );
         }
         assert_eq!(issue["severity"], "warning");
+        // These findings are localized, so `line` must be a real number, not
+        // the `null` that `.is_some()` alone would also accept.
+        assert!(
+            issue["line"].is_number(),
+            "localized finding should carry a numeric line: {issue}"
+        );
+        assert!(issue["suggestion"].is_string());
     }
 
     // The concrete remediations surface in the structured output.
@@ -595,4 +603,51 @@ fn test_lint_human_format_shows_remediation() {
         .code(2)
         .stdout(predicate::str::contains("has no timeout"))
         .stdout(predicate::str::contains("timeout: 10000"));
+}
+
+#[test]
+fn test_lint_json_invalid_yaml_is_error_severity_with_null_line() {
+    // An unparseable file is the one path that yields `error` severity and a
+    // `null` line. The JSON must still parse and carry that exact shape so a CI
+    // annotator can distinguish a hard parse failure from a flaky-assertion
+    // warning.
+    let temp = tempdir().unwrap();
+    let goss = temp.path().join("goss.yml");
+    fs::write(&goss, "file: [\n").unwrap();
+
+    let output = Command::new(assert_cmd::cargo::cargo_bin!("dgossgen"))
+        .args(["lint", goss.to_str().unwrap(), "--format", "json"])
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(2));
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("stdout must be valid JSON");
+    let arr = parsed.as_array().expect("JSON output is an array");
+    assert_eq!(arr.len(), 1, "expected one finding, got: {parsed}");
+    assert_eq!(arr[0]["severity"], "error");
+    assert_eq!(arr[0]["message"], "Invalid YAML syntax");
+    assert!(
+        arr[0]["line"].is_null(),
+        "an unlocalized parse failure serializes line as null: {parsed}"
+    );
+    assert!(arr[0]["suggestion"].is_string());
+}
+
+#[test]
+fn test_lint_human_invalid_yaml_shows_error_label_without_line() {
+    // Human mode renders the error-severity label and the no-line location
+    // fallback (`[file]`, no `:line`) for an unparseable file.
+    let temp = tempdir().unwrap();
+    let goss = temp.path().join("goss.yml");
+    fs::write(&goss, "file: [\n").unwrap();
+
+    Command::new(assert_cmd::cargo::cargo_bin!("dgossgen"))
+        .args(["lint", goss.to_str().unwrap()])
+        .assert()
+        .code(2)
+        .stdout(predicate::str::contains("error:"))
+        .stdout(predicate::str::contains("Invalid YAML syntax"))
+        // The location is the bare file label with no trailing `:line`.
+        .stdout(predicate::str::contains("goss.yml:").not());
 }
