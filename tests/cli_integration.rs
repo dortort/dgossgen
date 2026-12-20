@@ -210,6 +210,11 @@ fn test_lint_auto_detects_adjacent_wait_file() {
     .unwrap();
     fs::write(&wait, "command:\n  wait:\n    exec: curl localhost\n").unwrap();
 
+    // Pin the FULL detected path (temp-dir prefix included), not just a shared
+    // suffix: a bare-filename regression would still end in "goss_wait.yml:2]",
+    // so only the absolute path actually guards the real-path labelling.
+    let expected_label = format!("[{}:2]", wait.display());
+
     Command::new(assert_cmd::cargo::cargo_bin!("dgossgen"))
         .arg("lint")
         .arg(goss.to_str().unwrap())
@@ -217,7 +222,7 @@ fn test_lint_auto_detects_adjacent_wait_file() {
         .code(2)
         // The finding is labelled with the auto-detected wait file's real path
         // (not a bare filename) and its 1-based line.
-        .stdout(predicates::str::contains("goss_wait.yml:2]"))
+        .stdout(predicates::str::contains(expected_label))
         .stdout(predicates::str::contains(
             "Command 'wait' has no timeout (may hang)",
         ));
