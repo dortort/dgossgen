@@ -26,20 +26,80 @@ pub struct LintIssue {
     pub suggestion: Option<String>,
 }
 
-/// Best-effort 1-based line of the mapping key `key` in `content`.
+/// Leading-space indentation (in columns) of `raw`.
+fn indent_of(raw: &str) -> usize {
+    raw.len() - raw.trim_start().len()
+}
+
+/// The pre-colon key token of a block-mapping line, quotes stripped — or
+/// `None` when the line is blank, a comment, or has no `:` (so is not a
+/// `key:` line). Only the text *before* the first colon is considered, so a
+/// scalar value such as `/tmp/x` in `contains: /tmp/x` is never mistaken for a
+/// key.
+fn key_token(raw: &str) -> Option<&str> {
+    let line = raw.trim();
+    if line.is_empty() || line.starts_with('#') {
+        return None;
+    }
+    let head = line.split_once(':')?.0;
+    Some(head.trim().trim_matches(|c| c == '"' || c == '\''))
+}
+
+/// Best-effort 1-based line of the top-level `section:` key (e.g. `process:`).
 ///
-/// Goss suites are plain block-style YAML, so a key appears as the first token
-/// on its line followed by `:`. We scan for the first line whose pre-colon
-/// token (with any surrounding quotes stripped) equals `key`. This is a
-/// heuristic locator for CI annotations, not a YAML parser, so it deliberately
-/// ignores flow-style and anchors; callers treat a miss (`None`) as "unknown".
-fn find_key_line(content: &str, key: &str) -> Option<usize> {
+/// A heuristic locator for CI annotations, not a YAML parser: it matches the
+/// first column-0 `key:` line whose token equals `section`, and callers treat
+/// a miss (`None`) as "unknown".
+fn section_line(content: &str, section: &str) -> Option<usize> {
     content.lines().enumerate().find_map(|(idx, raw)| {
-        let line = raw.trim();
-        let before_colon = line.split_once(':').map(|(head, _)| head)?;
-        let token = before_colon.trim().trim_matches(|c| c == '"' || c == '\'');
-        (token == key).then_some(idx + 1)
+        (indent_of(raw) == 0 && key_token(raw) == Some(section)).then_some(idx + 1)
     })
+}
+
+/// Best-effort 1-based line of `key` as a *direct member* of the top-level
+/// `section` block (e.g. a command name under `command:`).
+///
+/// The scan is scoped to the section's own block and to that block's child
+/// indent, so neither a nested value line (`timeout: 0`) nor a same-named key
+/// living in a different section is mistaken for the member. It is a heuristic
+/// for CI annotations, not a YAML parser — callers treat a miss (`None`) as
+/// "unknown" rather than guessing.
+fn member_line(content: &str, section: &str, key: &str) -> Option<usize> {
+    let mut in_section = false;
+    let mut child_indent: Option<usize> = None;
+
+    for (idx, raw) in content.lines().enumerate() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let indent = indent_of(raw);
+
+        if !in_section {
+            if indent == 0 && key_token(raw) == Some(section) {
+                in_section = true;
+            }
+            continue;
+        }
+
+        if indent == 0 {
+            // A new top-level key ends the section; re-enter only if it is
+            // another occurrence of the same section (duplicate keys are
+            // rejected upstream, but stay robust).
+            in_section = key_token(raw) == Some(section);
+            child_indent = None;
+            continue;
+        }
+
+        // Inside the section body: lock onto the first child indent seen and
+        // only match keys at exactly that depth.
+        let depth = *child_indent.get_or_insert(indent);
+        if indent == depth && key_token(raw) == Some(key) {
+            return Some(idx + 1);
+        }
+    }
+
+    None
 }
 
 pub fn lint_goss_content(content: &str, filename: &str, issues: &mut Vec<LintIssue>) {
@@ -76,7 +136,7 @@ pub fn lint_goss_content(content: &str, filename: &str, issues: &mut Vec<LintIss
                     {
                         issues.push(LintIssue {
                             file: filename.to_string(),
-                            line: find_key_line(content, path),
+                            line: member_line(content, "file", path),
                             severity: Severity::Warning,
                             message: format!(
                                 "File assertion on ephemeral path '{}' may be flaky",
@@ -98,7 +158,7 @@ pub fn lint_goss_content(content: &str, filename: &str, issues: &mut Vec<LintIss
                 if proc_map.len() > 3 {
                     issues.push(LintIssue {
                         file: filename.to_string(),
-                        line: find_key_line(content, "process"),
+                        line: section_line(content, "process"),
                         severity: Severity::Warning,
                         message: "Many process assertions (>3) increase flake risk".to_string(),
                         suggestion: Some(
@@ -120,7 +180,7 @@ pub fn lint_goss_content(content: &str, filename: &str, issues: &mut Vec<LintIss
                         if timeout.is_none() || timeout == Some(0) {
                             issues.push(LintIssue {
                                 file: filename.to_string(),
-                                line: find_key_line(content, key),
+                                line: member_line(content, "command", key),
                                 severity: Severity::Warning,
                                 message: format!("Command '{}' has no timeout (may hang)", key),
                                 suggestion: Some("add 'timeout: 10000'".to_string()),
@@ -306,13 +366,53 @@ mod tests {
     }
 
     #[test]
-    fn test_find_key_line_handles_quoted_and_missing_keys() {
+    fn test_member_line_handles_quoted_and_missing_keys() {
         let yaml = "command:\n  'quoted name':\n    exec: x\n";
-        assert_eq!(find_key_line(yaml, "quoted name"), Some(2));
-        assert_eq!(find_key_line(yaml, "absent"), None);
-        // A path that only appears inside a value must not be mislocated to it.
+        assert_eq!(member_line(yaml, "command", "quoted name"), Some(2));
+        assert_eq!(member_line(yaml, "command", "absent"), None);
+        // A scalar that only appears in a value must not be mislocated to it.
         let yaml = "file:\n  /app/log:\n    contains: /tmp/other\n";
-        assert_eq!(find_key_line(yaml, "/app/log"), Some(2));
-        assert_eq!(find_key_line(yaml, "/tmp/other"), None);
+        assert_eq!(member_line(yaml, "file", "/app/log"), Some(2));
+        assert_eq!(member_line(yaml, "file", "/tmp/other"), None);
+    }
+
+    #[test]
+    fn test_member_line_ignores_nested_value_line_with_same_name() {
+        // A command literally named `timeout` must resolve to its own key line
+        // (5), not to the `timeout: 0` value nested under an earlier command.
+        let yaml = "command:\n  alpha:\n    exec: x\n    timeout: 0\n  timeout:\n    exec: y\n";
+        assert_eq!(member_line(yaml, "command", "timeout"), Some(5));
+    }
+
+    #[test]
+    fn test_member_line_is_scoped_to_its_section() {
+        // The same key name in two sections resolves within the requested
+        // section only — not to the first textual occurrence.
+        let yaml =
+            "command:\n  /tmp/cache:\n    exec: ls\n    timeout: 5000\nfile:\n  /tmp/cache:\n    exists: true\n";
+        assert_eq!(member_line(yaml, "file", "/tmp/cache"), Some(6));
+        assert_eq!(member_line(yaml, "command", "/tmp/cache"), Some(2));
+    }
+
+    #[test]
+    fn test_ephemeral_path_located_in_file_section_despite_command_collision() {
+        // End-to-end: the ephemeral-path finding is for the file-section key and
+        // must report its real line (6), not the colliding command key (2),
+        // which carries a timeout and so raises no finding of its own.
+        let yaml =
+            "command:\n  /tmp/cache:\n    exec: ls\n    timeout: 5000\nfile:\n  /tmp/cache:\n    exists: true\n";
+        let issue = one_issue(yaml);
+        assert!(issue.message.contains("ephemeral path"));
+        assert_eq!(issue.line, Some(6));
+    }
+
+    #[test]
+    fn test_section_line_locates_top_level_header() {
+        let yaml = "file:\n  /x:\n    exists: true\nprocess:\n  a: {}\n";
+        assert_eq!(section_line(yaml, "process"), Some(4));
+        assert_eq!(section_line(yaml, "absent"), None);
+        // A `process` key nested inside another block is not the top-level one.
+        let yaml = "command:\n  process:\n    exec: x\n";
+        assert_eq!(section_line(yaml, "process"), None);
     }
 }
