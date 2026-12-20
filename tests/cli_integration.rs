@@ -215,7 +215,8 @@ fn test_lint_auto_detects_adjacent_wait_file() {
         .arg(goss.to_str().unwrap())
         .assert()
         .code(2)
-        .stdout(predicates::str::contains("[goss_wait.yml]"))
+        // The finding is labelled with the wait file and its 1-based line.
+        .stdout(predicates::str::contains("[goss_wait.yml:2]"))
         .stdout(predicates::str::contains(
             "Command 'wait' has no timeout (may hang)",
         ));
@@ -515,4 +516,83 @@ fn test_explain_prints_derivation_report_for_nginx_fixture() {
         .stdout(predicates::str::contains("Port 443/tcp is listening"))
         .stdout(predicates::str::contains("Process 'nginx' is running"))
         .stdout(predicates::str::contains("Healthcheck"));
+}
+
+#[test]
+fn test_lint_json_format_is_machine_readable() {
+    // `lint --format json` must emit a JSON array on stdout (and nothing that
+    // would break parsing) so CI can turn the exit-2 signal into annotations.
+    let temp = tempdir().unwrap();
+    let goss = temp.path().join("goss.yml");
+    fs::write(
+        &goss,
+        "process:\n  a: {}\n  b: {}\n  c: {}\n  d: {}\ncommand:\n  probe:\n    exec: curl localhost\n",
+    )
+    .unwrap();
+
+    let output = Command::new(assert_cmd::cargo::cargo_bin!("dgossgen"))
+        .args(["lint", goss.to_str().unwrap(), "--format", "json"])
+        .output()
+        .unwrap();
+
+    // Findings present => exit code 2.
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "lint should exit 2 on findings"
+    );
+
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("stdout must be valid JSON");
+    let arr = parsed.as_array().expect("JSON output is an array");
+    // Four processes => flake-risk finding; the timeout-less command => one more.
+    assert_eq!(arr.len(), 2, "expected two findings, got: {parsed}");
+
+    for issue in arr {
+        for field in ["file", "line", "severity", "message", "suggestion"] {
+            assert!(
+                issue.get(field).is_some(),
+                "finding missing '{field}' field: {issue}"
+            );
+        }
+        assert_eq!(issue["severity"], "warning");
+    }
+
+    // The concrete remediations surface in the structured output.
+    let blob = parsed.to_string();
+    assert!(blob.contains("--profile minimal"));
+    assert!(blob.contains("timeout: 10000"));
+}
+
+#[test]
+fn test_lint_json_clean_file_is_empty_array_exit_zero() {
+    // A clean file still emits parseable JSON (an empty array) and exits 0.
+    let temp = tempdir().unwrap();
+    let goss = temp.path().join("goss.yml");
+    fs::write(&goss, "process:\n  only: {}\n").unwrap();
+
+    let output = Command::new(assert_cmd::cargo::cargo_bin!("dgossgen"))
+        .args(["lint", goss.to_str().unwrap(), "--format", "json"])
+        .output()
+        .unwrap();
+
+    assert!(output.status.success(), "clean lint should exit 0");
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("stdout must be valid JSON");
+    assert_eq!(parsed.as_array().map(|a| a.len()), Some(0));
+}
+
+#[test]
+fn test_lint_human_format_shows_remediation() {
+    // The default human output now carries the concrete fix beneath each finding.
+    let temp = tempdir().unwrap();
+    let goss = temp.path().join("goss.yml");
+    fs::write(&goss, "command:\n  probe:\n    exec: curl localhost\n").unwrap();
+
+    Command::new(assert_cmd::cargo::cargo_bin!("dgossgen"))
+        .args(["lint", goss.to_str().unwrap()])
+        .assert()
+        .code(2)
+        .stdout(predicate::str::contains("has no timeout"))
+        .stdout(predicate::str::contains("timeout: 10000"));
 }

@@ -75,7 +75,20 @@ enum Commands {
         /// Path to goss_wait.yml to lint (optional)
         #[arg(long)]
         wait_file: Option<PathBuf>,
+
+        /// Output format: human-readable text or machine-readable JSON
+        #[arg(long, value_enum, default_value_t = LintFormat::Human)]
+        format: LintFormat,
     },
+}
+
+/// Rendering mode for `dgossgen lint`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum LintFormat {
+    /// Styled, human-readable diagnostics on stdout.
+    Human,
+    /// A JSON array of findings on stdout, for CI annotation.
+    Json,
 }
 
 #[derive(Parser)]
@@ -174,7 +187,11 @@ fn run(cli: Cli) -> Result<ExitCode> {
             allow_network,
         } => cmd_probe(common, runtime, run_args, unsafe_run_arg, allow_network),
         Commands::Explain { common } => cmd_explain(common),
-        Commands::Lint { file, wait_file } => cmd_lint(file, wait_file),
+        Commands::Lint {
+            file,
+            wait_file,
+            format,
+        } => cmd_lint(file, wait_file, format),
     }
 }
 
@@ -503,9 +520,7 @@ fn cmd_explain(common: CommonArgs) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn cmd_lint(file: PathBuf, wait_file: Option<PathBuf>) -> Result<ExitCode> {
-    println!("{}", style("=== dgossgen lint ===").bold().cyan());
-
+fn cmd_lint(file: PathBuf, wait_file: Option<PathBuf>, format: LintFormat) -> Result<ExitCode> {
     let mut issues: Vec<lint::LintIssue> = Vec::new();
 
     // Lint main goss.yml
@@ -537,23 +552,57 @@ fn cmd_lint(file: PathBuf, wait_file: Option<PathBuf>) -> Result<ExitCode> {
         }
     }
 
+    match format {
+        LintFormat::Json => emit_lint_json(&issues),
+        LintFormat::Human => emit_lint_human(&issues),
+    }
+}
+
+/// Render lint findings as a JSON array on stdout and nothing else, so the
+/// output parses cleanly for CI annotators. Exit code still signals findings.
+fn emit_lint_json(issues: &[lint::LintIssue]) -> Result<ExitCode> {
+    let json = serde_json::to_string_pretty(issues).context("serializing lint findings to JSON")?;
+    println!("{json}");
+    Ok(lint_exit_code(issues))
+}
+
+/// Render lint findings as styled, human-readable diagnostics on stdout.
+fn emit_lint_human(issues: &[lint::LintIssue]) -> Result<ExitCode> {
+    println!("{}", style("=== dgossgen lint ===").bold().cyan());
+
     if issues.is_empty() {
         println!("{}", style("No issues found.").green());
-        Ok(ExitCode::SUCCESS)
-    } else {
-        for issue in &issues {
-            println!(
-                "{} [{}] {}",
-                style("warning:").yellow(),
-                issue.file,
-                issue.message
-            );
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    for issue in issues {
+        let location = match issue.line {
+            Some(line) => format!("{}:{}", issue.file, line),
+            None => issue.file.clone(),
+        };
+        let label = match issue.severity {
+            lint::Severity::Error => style("error:").red(),
+            lint::Severity::Warning => style("warning:").yellow(),
+        };
+        println!("{} [{}] {}", label, location, issue.message);
+        if let Some(suggestion) = &issue.suggestion {
+            println!("    {} {}", style("↳ fix:").dim(), suggestion);
         }
-        println!(
-            "\n{} issue(s) found.",
-            style(issues.len().to_string()).yellow().bold()
-        );
-        Ok(ExitCode::from(2))
+    }
+    println!(
+        "\n{} issue(s) found.",
+        style(issues.len().to_string()).yellow().bold()
+    );
+    Ok(lint_exit_code(issues))
+}
+
+/// Exit code 2 when any lint finding exists, else success — the single source
+/// of truth shared by both rendering paths so they cannot drift.
+fn lint_exit_code(issues: &[lint::LintIssue]) -> ExitCode {
+    if issues.is_empty() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(2)
     }
 }
 
