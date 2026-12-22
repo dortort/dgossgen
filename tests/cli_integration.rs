@@ -210,12 +210,19 @@ fn test_lint_auto_detects_adjacent_wait_file() {
     .unwrap();
     fs::write(&wait, "command:\n  wait:\n    exec: curl localhost\n").unwrap();
 
+    // Pin the FULL detected path (temp-dir prefix included), not just a shared
+    // suffix: a bare-filename regression would still end in "goss_wait.yml:2]",
+    // so only the absolute path actually guards the real-path labelling.
+    let expected_label = format!("[{}:2]", wait.display());
+
     Command::new(assert_cmd::cargo::cargo_bin!("dgossgen"))
         .arg("lint")
         .arg(goss.to_str().unwrap())
         .assert()
         .code(2)
-        .stdout(predicates::str::contains("[goss_wait.yml]"))
+        // The finding is labelled with the auto-detected wait file's real path
+        // (not a bare filename) and its 1-based line.
+        .stdout(predicates::str::contains(expected_label))
         .stdout(predicates::str::contains(
             "Command 'wait' has no timeout (may hang)",
         ));
@@ -515,4 +522,137 @@ fn test_explain_prints_derivation_report_for_nginx_fixture() {
         .stdout(predicates::str::contains("Port 443/tcp is listening"))
         .stdout(predicates::str::contains("Process 'nginx' is running"))
         .stdout(predicates::str::contains("Healthcheck"));
+}
+
+#[test]
+fn test_lint_json_format_is_machine_readable() {
+    // `lint --format json` must emit a JSON array on stdout (and nothing that
+    // would break parsing) so CI can turn the exit-2 signal into annotations.
+    let temp = tempdir().unwrap();
+    let goss = temp.path().join("goss.yml");
+    fs::write(
+        &goss,
+        "process:\n  a: {}\n  b: {}\n  c: {}\n  d: {}\ncommand:\n  probe:\n    exec: curl localhost\n",
+    )
+    .unwrap();
+
+    let output = Command::new(assert_cmd::cargo::cargo_bin!("dgossgen"))
+        .args(["lint", goss.to_str().unwrap(), "--format", "json"])
+        .output()
+        .unwrap();
+
+    // Findings present => exit code 2.
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "lint should exit 2 on findings"
+    );
+
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("stdout must be valid JSON");
+    let arr = parsed.as_array().expect("JSON output is an array");
+    // Four processes => flake-risk finding; the timeout-less command => one more.
+    assert_eq!(arr.len(), 2, "expected two findings, got: {parsed}");
+
+    for issue in arr {
+        for field in ["file", "line", "severity", "message", "suggestion"] {
+            assert!(
+                issue.get(field).is_some(),
+                "finding missing '{field}' field: {issue}"
+            );
+        }
+        assert_eq!(issue["severity"], "warning");
+        // These findings are localized, so `line` must be a real number, not
+        // the `null` that `.is_some()` alone would also accept.
+        assert!(
+            issue["line"].is_number(),
+            "localized finding should carry a numeric line: {issue}"
+        );
+        assert!(issue["suggestion"].is_string());
+    }
+
+    // The concrete remediations surface in the structured output.
+    let blob = parsed.to_string();
+    assert!(blob.contains("--profile minimal"));
+    assert!(blob.contains("timeout: 10000"));
+}
+
+#[test]
+fn test_lint_json_clean_file_is_empty_array_exit_zero() {
+    // A clean file still emits parseable JSON (an empty array) and exits 0.
+    let temp = tempdir().unwrap();
+    let goss = temp.path().join("goss.yml");
+    fs::write(&goss, "process:\n  only: {}\n").unwrap();
+
+    let output = Command::new(assert_cmd::cargo::cargo_bin!("dgossgen"))
+        .args(["lint", goss.to_str().unwrap(), "--format", "json"])
+        .output()
+        .unwrap();
+
+    assert!(output.status.success(), "clean lint should exit 0");
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("stdout must be valid JSON");
+    assert_eq!(parsed.as_array().map(|a| a.len()), Some(0));
+}
+
+#[test]
+fn test_lint_human_format_shows_remediation() {
+    // The default human output now carries the concrete fix beneath each finding.
+    let temp = tempdir().unwrap();
+    let goss = temp.path().join("goss.yml");
+    fs::write(&goss, "command:\n  probe:\n    exec: curl localhost\n").unwrap();
+
+    Command::new(assert_cmd::cargo::cargo_bin!("dgossgen"))
+        .args(["lint", goss.to_str().unwrap()])
+        .assert()
+        .code(2)
+        .stdout(predicate::str::contains("has no timeout"))
+        .stdout(predicate::str::contains("timeout: 10000"));
+}
+
+#[test]
+fn test_lint_json_invalid_yaml_is_error_severity_with_null_line() {
+    // An unparseable file is the one path that yields `error` severity and a
+    // `null` line. The JSON must still parse and carry that exact shape so a CI
+    // annotator can distinguish a hard parse failure from a flaky-assertion
+    // warning.
+    let temp = tempdir().unwrap();
+    let goss = temp.path().join("goss.yml");
+    fs::write(&goss, "file: [\n").unwrap();
+
+    let output = Command::new(assert_cmd::cargo::cargo_bin!("dgossgen"))
+        .args(["lint", goss.to_str().unwrap(), "--format", "json"])
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(2));
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("stdout must be valid JSON");
+    let arr = parsed.as_array().expect("JSON output is an array");
+    assert_eq!(arr.len(), 1, "expected one finding, got: {parsed}");
+    assert_eq!(arr[0]["severity"], "error");
+    assert_eq!(arr[0]["message"], "Invalid YAML syntax");
+    assert!(
+        arr[0]["line"].is_null(),
+        "an unlocalized parse failure serializes line as null: {parsed}"
+    );
+    assert!(arr[0]["suggestion"].is_string());
+}
+
+#[test]
+fn test_lint_human_invalid_yaml_shows_error_label_without_line() {
+    // Human mode renders the error-severity label and the no-line location
+    // fallback (`[file]`, no `:line`) for an unparseable file.
+    let temp = tempdir().unwrap();
+    let goss = temp.path().join("goss.yml");
+    fs::write(&goss, "file: [\n").unwrap();
+
+    Command::new(assert_cmd::cargo::cargo_bin!("dgossgen"))
+        .args(["lint", goss.to_str().unwrap()])
+        .assert()
+        .code(2)
+        .stdout(predicate::str::contains("error:"))
+        .stdout(predicate::str::contains("Invalid YAML syntax"))
+        // The location is the bare file label with no trailing `:line`.
+        .stdout(predicate::str::contains("goss.yml:").not());
 }
