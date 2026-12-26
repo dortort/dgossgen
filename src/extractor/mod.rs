@@ -82,6 +82,17 @@ pub fn extract_contract(
                         unresolved,
                         secret,
                     } = resolver.resolve_checked(&process_word(dir, escape));
+                    // An empty resolved value (a variable that expanded to "") is a
+                    // Docker no-op: the working directory is left unchanged and
+                    // nothing is asserted. Distinct from the unresolved and secret
+                    // cases handled below.
+                    if !unresolved && !secret && resolved.is_empty() {
+                        contract.warnings.push(format!(
+                            "WORKDIR '{dir}' resolved to an empty value; working directory \
+                             left unchanged and no directory assertion generated"
+                        ));
+                        continue;
+                    }
                     // `None` means unknown (unresolved, secret, or unknown base); never asserted.
                     let new_workdir = if unresolved {
                         contract.warnings.push(format!(
@@ -166,6 +177,13 @@ pub fn extract_contract(
                             ));
                             continue;
                         }
+                        if resolved.is_empty() {
+                            contract.warnings.push(format!(
+                                "EXPOSE '{raw_token}' resolved to an empty value; no port \
+                                 assertion generated"
+                            ));
+                            continue;
+                        }
 
                         let (specs, warning) = parse_expose_token(&resolved);
                         if let Some(w) = warning {
@@ -201,6 +219,12 @@ pub fn extract_contract(
                         if secret {
                             contract.warnings.push(format!(
                                 "VOLUME '{vol}' uses a secret build arg; volume not recorded"
+                            ));
+                            continue;
+                        }
+                        if resolved.is_empty() {
+                            contract.warnings.push(format!(
+                                "VOLUME '{vol}' resolved to an empty value; volume not recorded"
                             ));
                             continue;
                         }
@@ -343,6 +367,13 @@ pub fn extract_contract(
                             ));
                             continue;
                         }
+                        DestPath::Empty => {
+                            contract.warnings.push(format!(
+                                "COPY destination '{dest}' resolved to an empty value; no file \
+                                     assertion generated"
+                            ));
+                            continue;
+                        }
                     };
 
                     let confidence = Confidence::Medium;
@@ -420,6 +451,13 @@ pub fn extract_contract(
                         DestPath::Secret => {
                             contract.warnings.push(format!(
                                 "ADD destination '{dest}' uses a secret build arg; no file \
+                                     assertion generated"
+                            ));
+                            continue;
+                        }
+                        DestPath::Empty => {
+                            contract.warnings.push(format!(
+                                "ADD destination '{dest}' resolved to an empty value; no file \
                                      assertion generated"
                             ));
                             continue;
@@ -711,6 +749,8 @@ enum DestPath {
     UnknownWorkdir,
     /// The destination substituted a secret-derived variable.
     Secret,
+    /// The destination resolved to the empty string (a variable expanded to "").
+    Empty,
 }
 
 /// Resolve a COPY/ADD dest; a relative one joins `current_workdir`, `None` if unknown.
@@ -730,6 +770,9 @@ fn resolve_dest_path(
     }
     if secret {
         return DestPath::Secret;
+    }
+    if resolved_dest.is_empty() {
+        return DestPath::Empty;
     }
     if resolved_dest.starts_with('/') {
         return DestPath::Resolved(resolved_dest);
@@ -964,6 +1007,9 @@ CMD ["node", "server.js"]
 
     #[test]
     fn test_escaped_dollar_in_unresolved_arg_never_leaks_marker() {
+        // `ENV T=$MISSING` taints T, so `${T:-...}` stays unresolved and is kept
+        // verbatim; the escaped `$` in the default must surface as a literal `$`,
+        // never the internal sentinel.
         let content = "FROM alpine\nENV T=$MISSING\nUSER ${T:-\\$x}\nVOLUME /data/${T:-\\$y}\n";
         let df = parse_dockerfile_content(content).unwrap();
         let contract = extract_contract(&df, None, &[], &PolicyConfig::default());
@@ -1764,21 +1810,98 @@ WORKDIR /app/$DIR
     }
 
     #[test]
-    fn test_tainted_env_var_with_dash_default_is_dropped() {
-        // A tainted var's `-`/`:-` default isn't substituted (Docker treats it as set-empty).
-        let content = "FROM alpine\nENV DIR=$MISSING\nWORKDIR /srv/${DIR-fallback}\n";
+    fn test_tainted_env_var_default_is_dropped_both_forms() {
+        // A tainted var (set from an unresolved source) stays conservative for
+        // every default form, `:-` included: its real value could be supplied at
+        // build time or by the base image, so substituting a default would risk a
+        // confident but wrong assertion. Both forms drop with no path assertion.
+        for expr in ["${DIR-fallback}", "${DIR:-fallback}"] {
+            let content = format!("FROM alpine\nENV DIR=$MISSING\nWORKDIR /srv/{expr}\n");
+            let df = parse_dockerfile_content(&content).unwrap();
+            let contract = extract_contract(&df, None, &[], &PolicyConfig::default());
+
+            assert_eq!(contract.workdir, None, "{expr}");
+            assert!(
+                !contract.assertions.iter().any(|a| matches!(
+                    &a.kind,
+                    AssertionKind::FileExists { path, .. } if path.contains("fallback")
+                )),
+                "a tainted var's default must not be substituted ({expr}): {:?}",
+                contract.assertions
+            );
+        }
+    }
+
+    #[test]
+    fn test_empty_resolved_value_generates_no_bogus_assertions() {
+        // A variable that resolves to the empty string (here an explicit
+        // `ENV EMPTY=`) must not fabricate an empty-path/empty-port assertion when
+        // referenced bare; each consumer skips it with an "empty value" warning.
+        let content = "FROM alpine\nENV EMPTY=\nWORKDIR /start\nWORKDIR $EMPTY\n\
+                       VOLUME $EMPTY\nEXPOSE $EMPTY\nUSER $EMPTY\n";
         let df = parse_dockerfile_content(content).unwrap();
         let contract = extract_contract(&df, None, &[], &PolicyConfig::default());
 
-        assert_eq!(contract.workdir, None);
+        // The empty WORKDIR is a no-op: the prior /start directory stands.
+        assert_eq!(contract.workdir, Some("/start".to_string()));
+        assert!(contract.volumes.is_empty(), "{:?}", contract.volumes);
+        assert!(
+            contract.exposed_ports.is_empty(),
+            "{:?}",
+            contract.exposed_ports
+        );
         assert!(
             !contract.assertions.iter().any(|a| matches!(
                 &a.kind,
-                AssertionKind::FileExists { path, .. } if path.contains("fallback")
+                AssertionKind::FileExists { path, .. } if path.is_empty() || path == "//"
             )),
-            "a tainted var's dash-default must not be substituted: {:?}",
+            "no empty/degenerate path assertion may ship: {:?}",
             contract.assertions
         );
+        for subject in ["WORKDIR", "VOLUME", "EXPOSE", "USER"] {
+            assert!(
+                contract
+                    .warnings
+                    .iter()
+                    .any(|w| w.starts_with(subject) && w.contains("empty value")),
+                "expected an empty-value warning for {subject}: {:?}",
+                contract.warnings
+            );
+        }
+    }
+
+    #[test]
+    fn test_empty_resolved_copy_add_dest_generates_no_assertion() {
+        // A COPY/ADD destination that resolves to the empty string must not be
+        // joined onto the working directory and shipped as a bogus assertion; each
+        // is skipped with an "empty value" warning. `WORKDIR /dst` ensures the
+        // relative-join path (which an unguarded empty dest would hit) is live.
+        let content = "FROM alpine\nENV EMPTY=\nWORKDIR /dst\n\
+                       COPY app ${EMPTY}\nADD pkg.tar ${EMPTY}\n";
+        let df = parse_dockerfile_content(content).unwrap();
+        let contract = extract_contract(&df, None, &[], &PolicyConfig::default());
+
+        // The only FileExists assertion is the WORKDIR /dst directory; no empty or
+        // workdir-joined destination path is shipped.
+        assert!(
+            !contract.assertions.iter().any(|a| matches!(
+                &a.kind,
+                AssertionKind::FileExists { path, .. }
+                    if path.is_empty() || path == "/dst/" || path == "/dst//"
+            )),
+            "no empty/joined dest assertion may ship: {:?}",
+            contract.assertions
+        );
+        for subject in ["COPY destination", "ADD destination"] {
+            assert!(
+                contract
+                    .warnings
+                    .iter()
+                    .any(|w| w.starts_with(subject) && w.contains("empty value")),
+                "expected an empty-value warning for {subject}: {:?}",
+                contract.warnings
+            );
+        }
     }
 
     #[test]
