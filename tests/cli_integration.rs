@@ -215,7 +215,9 @@ fn test_lint_auto_detects_adjacent_wait_file() {
         .arg(goss.to_str().unwrap())
         .assert()
         .code(2)
-        .stdout(predicates::str::contains("[goss_wait.yml]"))
+        // The wait-file finding is now labelled with the file and the 1-based
+        // line of the offending command key ('wait:' is on line 2).
+        .stdout(predicates::str::contains("[goss_wait.yml:2]"))
         .stdout(predicates::str::contains(
             "Command 'wait' has no timeout (may hang)",
         ));
@@ -515,4 +517,94 @@ fn test_explain_prints_derivation_report_for_nginx_fixture() {
         .stdout(predicates::str::contains("Port 443/tcp is listening"))
         .stdout(predicates::str::contains("Process 'nginx' is running"))
         .stdout(predicates::str::contains("Healthcheck"));
+}
+
+#[test]
+fn test_lint_human_output_includes_remediation() {
+    // A goss.yml with a timeout-less command and four process assertions must,
+    // in human mode, print the diagnosis AND a concrete fix for each finding.
+    let temp = tempdir().unwrap();
+    let goss = temp.path().join("goss.yml");
+    fs::write(
+        &goss,
+        "command:\n  check:\n    exec: myapp --version\nprocess:\n  a: {}\n  b: {}\n  c: {}\n  d: {}\n",
+    )
+    .unwrap();
+
+    Command::new(assert_cmd::cargo::cargo_bin!("dgossgen"))
+        .args(["lint", goss.to_str().unwrap()])
+        .assert()
+        .code(2)
+        // Diagnosis is still present...
+        .stdout(predicates::str::contains("has no timeout"))
+        // ...now paired with the one-line remediation.
+        .stdout(predicates::str::contains("timeout: 10000"))
+        .stdout(predicates::str::contains("--profile minimal"));
+}
+
+#[test]
+fn test_lint_json_output_is_machine_readable() {
+    // `--format json` must put nothing but a parseable JSON array on stdout,
+    // each finding carrying file/line/severity/message/suggestion, and still
+    // exit 2 so CI can gate on it.
+    let temp = tempdir().unwrap();
+    let goss = temp.path().join("goss.yml");
+    fs::write(
+        &goss,
+        "command:\n  check:\n    exec: myapp --version\nprocess:\n  a: {}\n  b: {}\n  c: {}\n  d: {}\n",
+    )
+    .unwrap();
+
+    let output = Command::new(assert_cmd::cargo::cargo_bin!("dgossgen"))
+        .args(["lint", goss.to_str().unwrap(), "--format", "json"])
+        .output()
+        .unwrap();
+
+    // Exit code 2 signals findings.
+    assert_eq!(output.status.code(), Some(2));
+
+    // The decorative "=== dgossgen lint ===" header must NOT pollute stdout.
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        !stdout.contains("dgossgen lint"),
+        "json stdout must not contain the human header: {stdout}"
+    );
+
+    // stdout parses as a JSON array of at least two findings with the full shape.
+    let findings: serde_json::Value = serde_json::from_str(&stdout)
+        .unwrap_or_else(|e| panic!("stdout did not parse as JSON ({e}): {stdout}"));
+    let arr = findings.as_array().expect("findings is a JSON array");
+    assert!(arr.len() >= 2, "expected >=2 findings, got {}", arr.len());
+
+    for f in arr {
+        assert!(f.get("file").and_then(|v| v.as_str()).is_some());
+        assert!(f.get("severity").and_then(|v| v.as_str()).is_some());
+        assert!(f.get("message").and_then(|v| v.as_str()).is_some());
+        assert!(f.get("suggestion").and_then(|v| v.as_str()).is_some());
+        // These two findings are tied to concrete keys, so each has a line.
+        assert!(f.get("line").and_then(|v| v.as_u64()).is_some());
+    }
+}
+
+#[test]
+fn test_lint_json_clean_suite_is_empty_array_exit_zero() {
+    // A clean suite prints an empty JSON array (not "No issues found.") and
+    // exits 0, so JSON consumers never have to special-case the clean path.
+    let temp = tempdir().unwrap();
+    let goss = temp.path().join("goss.yml");
+    fs::write(
+        &goss,
+        "command:\n  check:\n    exec: myapp --version\n    timeout: 10000\n",
+    )
+    .unwrap();
+
+    let output = Command::new(assert_cmd::cargo::cargo_bin!("dgossgen"))
+        .args(["lint", goss.to_str().unwrap(), "--format", "json"])
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(0));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let findings: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(findings.as_array().map(|a| a.len()), Some(0));
 }
