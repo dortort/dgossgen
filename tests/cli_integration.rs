@@ -215,9 +215,9 @@ fn test_lint_auto_detects_adjacent_wait_file() {
         .arg(goss.to_str().unwrap())
         .assert()
         .code(2)
-        // The wait-file finding is now labelled with the file and the 1-based
-        // line of the offending command key ('wait:' is on line 2).
-        .stdout(predicates::str::contains("[goss_wait.yml:2]"))
+        // The wait-file finding is labelled with the file (full detected path)
+        // and the 1-based line of the offending command key ('wait:' on line 2).
+        .stdout(predicates::str::contains("goss_wait.yml:2"))
         .stdout(predicates::str::contains(
             "Command 'wait' has no timeout (may hang)",
         ));
@@ -607,4 +607,41 @@ fn test_lint_json_clean_suite_is_empty_array_exit_zero() {
     let stdout = String::from_utf8(output.stdout).unwrap();
     let findings: serde_json::Value = serde_json::from_str(&stdout).unwrap();
     assert_eq!(findings.as_array().map(|a| a.len()), Some(0));
+}
+
+#[test]
+fn test_lint_json_auto_detected_wait_file_uses_full_path() {
+    // An auto-detected adjacent goss_wait.yml must be labelled in JSON with a
+    // path that locates it (contains its directory), not a bare basename, so a
+    // CI consumer can resolve the source relative to its own working directory.
+    let temp = tempdir().unwrap();
+    let sub = temp.path().join("suites").join("api");
+    fs::create_dir_all(&sub).unwrap();
+    let goss = sub.join("goss.yml");
+    let wait = sub.join("goss_wait.yml");
+    fs::write(
+        &goss,
+        "command:\n  ready:\n    exec: true\n    timeout: 5000\n",
+    )
+    .unwrap();
+    fs::write(&wait, "command:\n  wait:\n    exec: curl localhost\n").unwrap();
+
+    let output = Command::new(assert_cmd::cargo::cargo_bin!("dgossgen"))
+        .args(["lint", goss.to_str().unwrap(), "--format", "json"])
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(2));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let findings: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let arr = findings.as_array().unwrap();
+    let wait_finding = arr
+        .iter()
+        .find(|f| f["message"].as_str().unwrap_or("").contains("'wait'"))
+        .expect("wait-file finding present");
+    let file = wait_finding["file"].as_str().unwrap();
+    assert!(
+        file.contains("suites/api/goss_wait.yml") || file.contains("suites\\api\\goss_wait.yml"),
+        "expected a locating path, got {file}"
+    );
 }

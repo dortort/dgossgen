@@ -556,7 +556,14 @@ fn cmd_lint(file: PathBuf, wait_file: Option<PathBuf>, format: LintFormat) -> Re
             .join("goss_wait.yml");
         if wait_path.exists() {
             let wait_content = std::fs::read_to_string(&wait_path)?;
-            lint::lint_goss_content(&wait_content, "goss_wait.yml", &mut issues);
+            // Label findings with the detected file's full path (as the
+            // explicit --wait-file branch does), not the bare basename, so a
+            // JSON consumer can locate the source relative to its own cwd.
+            lint::lint_goss_content(
+                &wait_content,
+                wait_path.to_str().unwrap_or("goss_wait.yml"),
+                &mut issues,
+            );
         }
     }
 
