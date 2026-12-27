@@ -61,18 +61,36 @@ fn indent_of(raw: &str) -> usize {
 /// Net change in flow-collection nesting contributed by `line`: `+1` per `{`
 /// or `[`, `-1` per `}` or `]`. Used to tell when the scan is inside a
 /// flow-style mapping/sequence, where keys do not sit on their own block lines
-/// and indentation no longer identifies a node. The count is deliberately
-/// naive (it does not exclude braces inside quoted scalars), which only ever
-/// makes the locator *more* conservative — treating a line as flow context and
-/// declining to locate — never less.
+/// and indentation no longer identifies a node. Braces inside single- or
+/// double-quoted scalars are ignored (a double-quoted `\"` escape is honored),
+/// so a quoted shell string in an `exec:` value — e.g. `awk '{print}'` — does
+/// not perturb the count. This is still a heuristic, not a YAML tokenizer:
+/// block scalars and other exotic forms can mislead it, but the locator only
+/// ever uses the depth to *decline* (omit the line), never to report a line it
+/// has not matched directly, so at worst a line is omitted, never wrong.
 fn flow_delta(line: &str) -> i32 {
-    line.chars()
-        .map(|c| match c {
-            '{' | '[' => 1,
-            '}' | ']' => -1,
-            _ => 0,
-        })
-        .sum()
+    let mut depth = 0i32;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for c in line.chars() {
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if q == '"' && c == '\\' {
+                escaped = true;
+            } else if c == q {
+                quote = None;
+            }
+            continue;
+        }
+        match c {
+            '"' | '\'' => quote = Some(c),
+            '{' | '[' => depth += 1,
+            '}' | ']' => depth -= 1,
+            _ => {}
+        }
+    }
+    depth
 }
 
 /// Locate the 1-based line of a top-level mapping key (indentation zero), so a
@@ -460,6 +478,29 @@ mod tests {
             .find(|i| i.message.contains("Command 'check' has no timeout"))
             .expect("command 'check' lacks a timeout");
         assert_eq!(timeout.line, Some(5));
+    }
+
+    #[test]
+    fn test_flow_delta_ignores_braces_in_quoted_scalars() {
+        // Balanced structural braces: net zero.
+        assert_eq!(flow_delta("a: {b: c}"), 0);
+        // Braces inside quotes do not count.
+        assert_eq!(flow_delta("exec: \"echo {{{\""), 0);
+        assert_eq!(flow_delta("exec: 'awk {print}'"), 0);
+        // A real structural open with a quoted brace in the value.
+        assert_eq!(flow_delta("holder: {note: \"}}\"},"), 0);
+        // Escaped quote inside a double-quoted scalar keeps us in the string.
+        assert_eq!(flow_delta("v: \"a\\\"{\""), 0);
+    }
+
+    #[test]
+    fn test_section_lookup_unbalanced_quoted_brace_in_exec_does_not_hide_sibling() {
+        // A block command whose exec value carries an unbalanced brace *inside a
+        // quoted string* must not be mistaken for opening a flow collection, so
+        // a later sibling without a timeout is still located.
+        let content =
+            "command:\n  a:\n    exec: \"echo {\"\n    timeout: 1000\n  b:\n    exec: x\n";
+        assert_eq!(find_key_line_in_section(content, "command", "b"), Some(5));
     }
 
     #[test]
