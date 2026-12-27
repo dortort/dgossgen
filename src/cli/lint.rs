@@ -1,7 +1,60 @@
-#[derive(Debug, Clone, PartialEq, Eq)]
+use serde::Serialize;
+
+/// How serious a lint finding is. `Error` marks a problem that prevents the
+/// suite from being linted at all (e.g. invalid YAML); `Warning` marks a
+/// likely-flake heuristic that the user may choose to accept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Severity {
+    Error,
+    Warning,
+}
+
+impl Severity {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Severity::Error => "error",
+            Severity::Warning => "warning",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct LintIssue {
     pub file: String,
+    /// 1-based line of the offending key in the source, when it could be
+    /// located by a simple scan. `None` for findings not tied to one line
+    /// (e.g. a whole-document YAML parse failure).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line: Option<usize>,
+    pub severity: Severity,
+    /// The diagnosis: what is wrong.
     pub message: String,
+    /// The remediation: a concrete action that resolves the finding.
+    pub suggestion: String,
+}
+
+/// Locate the 1-based line of a mapping key by a simple scan, so a lint finding
+/// can point the user (and CI annotations) at the offending line. Matches a
+/// line whose trimmed text begins with `key:`, tolerating single- or
+/// double-quoted keys as goss/YAML may emit them. Returns the first match;
+/// `None` if the key is not found literally (e.g. it only appears via a YAML
+/// anchor), which the caller records as a line-less finding rather than
+/// guessing.
+fn find_key_line(content: &str, key: &str) -> Option<usize> {
+    for (idx, raw) in content.lines().enumerate() {
+        let trimmed = raw.trim_start();
+        let rest = trimmed
+            .strip_prefix(key)
+            .or_else(|| trimmed.strip_prefix(&format!("\"{key}\"")))
+            .or_else(|| trimmed.strip_prefix(&format!("'{key}'")));
+        if let Some(after) = rest {
+            if after.trim_start().starts_with(':') {
+                return Some(idx + 1);
+            }
+        }
+    }
+    None
 }
 
 pub fn lint_goss_content(content: &str, filename: &str, issues: &mut Vec<LintIssue>) {
@@ -16,7 +69,10 @@ pub fn lint_goss_content(content: &str, filename: &str, issues: &mut Vec<LintIss
     if parsed.is_err() {
         issues.push(LintIssue {
             file: filename.to_string(),
+            line: None,
+            severity: Severity::Error,
             message: "Invalid YAML syntax".to_string(),
+            suggestion: "fix the YAML syntax error before linting (validate with `goss validate` or a YAML linter)".to_string(),
         });
         return;
     }
@@ -35,10 +91,13 @@ pub fn lint_goss_content(content: &str, filename: &str, issues: &mut Vec<LintIss
                     {
                         issues.push(LintIssue {
                             file: filename.to_string(),
+                            line: find_key_line(content, path),
+                            severity: Severity::Warning,
                             message: format!(
                                 "File assertion on ephemeral path '{}' may be flaky",
                                 path
                             ),
+                            suggestion: "remove this assertion or move readiness-sensitive checks to goss_wait.yml".to_string(),
                         });
                     }
                 }
@@ -51,7 +110,10 @@ pub fn lint_goss_content(content: &str, filename: &str, issues: &mut Vec<LintIss
                 if proc_map.len() > 3 {
                     issues.push(LintIssue {
                         file: filename.to_string(),
+                        line: find_key_line(content, "process"),
+                        severity: Severity::Warning,
                         message: "Many process assertions (>3) increase flake risk".to_string(),
+                        suggestion: "keep only the primary process, or regenerate with `--profile minimal` to drop low-confidence process checks".to_string(),
                     });
                 }
             }
@@ -67,7 +129,10 @@ pub fn lint_goss_content(content: &str, filename: &str, issues: &mut Vec<LintIss
                         if timeout.is_none() || timeout == Some(0) {
                             issues.push(LintIssue {
                                 file: filename.to_string(),
+                                line: find_key_line(content, key),
+                                severity: Severity::Warning,
                                 message: format!("Command '{}' has no timeout (may hang)", key),
+                                suggestion: "add `timeout: 10000` (milliseconds) to this command".to_string(),
                             });
                         }
                     }
@@ -194,5 +259,102 @@ mod tests {
         // Exactly three is the boundary: at or below the threshold, no finding.
         let yaml = "process:\n  a: {}\n  b: {}\n  c: {}\n";
         assert!(lint(yaml).is_empty());
+    }
+
+    fn issues_for(yaml: &str) -> Vec<LintIssue> {
+        let mut issues = Vec::new();
+        lint_goss_content(yaml, "goss.yml", &mut issues);
+        issues
+    }
+
+    #[test]
+    fn test_timeout_issue_carries_remediation_and_line() {
+        let yaml = "command:\n  a:\n    exec: x\n";
+        let issues = issues_for(yaml);
+        assert_eq!(issues.len(), 1);
+        let issue = &issues[0];
+        assert_eq!(issue.severity, Severity::Warning);
+        assert_eq!(issue.file, "goss.yml");
+        // The remediation names the concrete fix.
+        assert!(
+            issue.suggestion.contains("timeout: 10000"),
+            "suggestion was: {}",
+            issue.suggestion
+        );
+        // The command key 'a' is on line 2 (1-based).
+        assert_eq!(issue.line, Some(2));
+    }
+
+    #[test]
+    fn test_ephemeral_path_issue_carries_remediation_and_line() {
+        let yaml = "file:\n  /tmp/cache:\n    exists: true\n";
+        let issues = issues_for(yaml);
+        assert_eq!(issues.len(), 1);
+        let issue = &issues[0];
+        assert_eq!(issue.severity, Severity::Warning);
+        assert!(
+            issue.suggestion.contains("goss_wait.yml"),
+            "suggestion was: {}",
+            issue.suggestion
+        );
+        assert_eq!(issue.line, Some(2));
+    }
+
+    #[test]
+    fn test_process_count_issue_carries_remediation_and_line() {
+        let yaml = "process:\n  a: {}\n  b: {}\n  c: {}\n  d: {}\n";
+        let issues = issues_for(yaml);
+        assert_eq!(issues.len(), 1);
+        let issue = &issues[0];
+        assert_eq!(issue.severity, Severity::Warning);
+        assert!(
+            issue.suggestion.contains("--profile minimal"),
+            "suggestion was: {}",
+            issue.suggestion
+        );
+        // Points at the top-level `process:` key on line 1.
+        assert_eq!(issue.line, Some(1));
+    }
+
+    #[test]
+    fn test_invalid_yaml_is_error_severity_with_no_line() {
+        let issues = issues_for("file: [");
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0].severity, Severity::Error);
+        assert_eq!(issues[0].line, None);
+        assert!(!issues[0].suggestion.is_empty());
+    }
+
+    #[test]
+    fn test_find_key_line_matches_quoted_keys_and_misses_absent() {
+        let content = "command:\n  \"quoted\":\n    exec: x\n  'single':\n    exec: y\n";
+        assert_eq!(find_key_line(content, "command"), Some(1));
+        assert_eq!(find_key_line(content, "quoted"), Some(2));
+        assert_eq!(find_key_line(content, "single"), Some(4));
+        // A key that never appears literally yields no line rather than a guess.
+        assert_eq!(find_key_line(content, "absent"), None);
+        // A prefix of a real key must not match (`comm` is not `command`).
+        assert_eq!(find_key_line(content, "comm"), None);
+    }
+
+    #[test]
+    fn test_issue_serializes_to_expected_json_shape() {
+        let yaml = "command:\n  a:\n    exec: x\n";
+        let issues = issues_for(yaml);
+        let value = serde_json::to_value(&issues[0]).unwrap();
+        assert_eq!(value["file"], "goss.yml");
+        assert_eq!(value["severity"], "warning");
+        assert_eq!(value["line"], 2);
+        assert!(value["message"].is_string());
+        assert!(value["suggestion"].is_string());
+    }
+
+    #[test]
+    fn test_lineless_issue_omits_line_in_json() {
+        let issues = issues_for("file: [");
+        let value = serde_json::to_value(&issues[0]).unwrap();
+        // `line: None` is skipped, not serialized as null.
+        assert!(value.get("line").is_none());
+        assert_eq!(value["severity"], "error");
     }
 }
