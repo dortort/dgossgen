@@ -63,15 +63,19 @@ fn indent_of(raw: &str) -> usize {
 /// flow-style mapping/sequence, where keys do not sit on their own block lines
 /// and indentation no longer identifies a node. Braces inside single- or
 /// double-quoted scalars are ignored (a double-quoted `\"` escape is honored),
-/// so a quoted shell string in an `exec:` value — e.g. `awk '{print}'` — does
-/// not perturb the count. This is still a heuristic, not a YAML tokenizer:
-/// block scalars and other exotic forms can mislead it, but the locator only
-/// ever uses the depth to *decline* (omit the line), never to report a line it
-/// has not matched directly, so at worst a line is omitted, never wrong.
+/// and a `#` comment (at line start or after whitespace, outside quotes) ends
+/// the count, so neither a quoted shell string in an `exec:` value (e.g. `awk
+/// '{print}'`) nor a trailing `# note }` comment perturbs it. This is still a
+/// heuristic, not a YAML tokenizer: multi-line quoted and block scalars can
+/// mislead it, but on realistic (block-style, machine-generated) goss suites
+/// the locator matches a block key directly or declines; it uses depth only to
+/// skip the interior of a flow collection.
 fn flow_delta(line: &str) -> i32 {
     let mut depth = 0i32;
     let mut quote: Option<char> = None;
     let mut escaped = false;
+    // Start-of-line counts as "preceded by whitespace" for the comment rule.
+    let mut prev_ws = true;
     for c in line.chars() {
         if let Some(q) = quote {
             if escaped {
@@ -81,13 +85,26 @@ fn flow_delta(line: &str) -> i32 {
             } else if c == q {
                 quote = None;
             }
+            prev_ws = false;
             continue;
         }
         match c {
-            '"' | '\'' => quote = Some(c),
-            '{' | '[' => depth += 1,
-            '}' | ']' => depth -= 1,
-            _ => {}
+            // A `#` after whitespace (or at line start) begins a comment that
+            // runs to end of line and contributes no nesting.
+            '#' if prev_ws => break,
+            '"' | '\'' => {
+                quote = Some(c);
+                prev_ws = false;
+            }
+            '{' | '[' => {
+                depth += 1;
+                prev_ws = false;
+            }
+            '}' | ']' => {
+                depth -= 1;
+                prev_ws = false;
+            }
+            _ => prev_ws = c.is_whitespace(),
         }
     }
     depth
@@ -491,6 +508,21 @@ mod tests {
         assert_eq!(flow_delta("holder: {note: \"}}\"},"), 0);
         // Escaped quote inside a double-quoted scalar keeps us in the string.
         assert_eq!(flow_delta("v: \"a\\\"{\""), 0);
+        // Braces inside a comment do not count.
+        assert_eq!(flow_delta("holder: { # }}"), 1);
+        assert_eq!(flow_delta("# }}}}"), 0);
+        // A '#' not preceded by whitespace is not a comment.
+        assert_eq!(flow_delta("url: a#b{"), 1);
+    }
+
+    #[test]
+    fn test_section_lookup_ignores_braces_in_comments() {
+        // Regression (coderabbit): braces inside a comment must not close a flow
+        // collection early and mislocate a finding onto an interior node.
+        let content = "command: {\n  holder: { # }}\n  exec: echo,\n  timeout: 1000},\n  exec: {exec: echo}\n}\n";
+        // The whole section is a flow mapping, so the locator declines rather
+        // than pointing at the interior `exec` on line 3.
+        assert_eq!(find_key_line_in_section(content, "command", "exec"), None);
     }
 
     #[test]
