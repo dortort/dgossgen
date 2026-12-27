@@ -58,6 +58,23 @@ fn indent_of(raw: &str) -> usize {
     raw.len() - raw.trim_start().len()
 }
 
+/// Net change in flow-collection nesting contributed by `line`: `+1` per `{`
+/// or `[`, `-1` per `}` or `]`. Used to tell when the scan is inside a
+/// flow-style mapping/sequence, where keys do not sit on their own block lines
+/// and indentation no longer identifies a node. The count is deliberately
+/// naive (it does not exclude braces inside quoted scalars), which only ever
+/// makes the locator *more* conservative — treating a line as flow context and
+/// declining to locate — never less.
+fn flow_delta(line: &str) -> i32 {
+    line.chars()
+        .map(|c| match c {
+            '{' | '[' => 1,
+            '}' | ']' => -1,
+            _ => 0,
+        })
+        .sum()
+}
+
 /// Locate the 1-based line of a top-level mapping key (indentation zero), so a
 /// section-level finding such as the process-count rule can point at the
 /// section header. `None` if the key never appears literally at top level.
@@ -73,15 +90,29 @@ fn find_top_level_key_line(content: &str, key: &str) -> Option<usize> {
 /// another section (e.g. `command.nginx` vs `process.nginx`). Only keys at the
 /// first indentation level under the section header match, so a child key such
 /// as `exec:` cannot be mistaken for a resource key. Returns the first match
-/// inside the section; `None` if the section or key is absent, or the key is
-/// present only via a YAML anchor (so it has no literal line), in which case
-/// the caller records a line-less finding rather than guessing.
+/// inside the section; `None` if the section or key is absent, the key is
+/// present only via a YAML anchor (so it has no literal line), or the section
+/// is written in flow style (`command: {a: {...}, ...}`) where indentation no
+/// longer identifies a node — in every such case the caller records a
+/// line-less finding rather than guessing a wrong line.
 fn find_key_line_in_section(content: &str, section: &str, key: &str) -> Option<usize> {
     let mut in_section = false;
     let mut key_indent: Option<usize> = None;
+    // Running flow-collection depth. A line is structural (a block-mapping key
+    // or section header) only when the scan is at depth 0 at its start; lines
+    // inside a flow collection are its interior, not block keys.
+    let mut flow_depth: i32 = 0;
     for (idx, raw) in content.lines().enumerate() {
+        let depth_at_line_start = flow_depth;
+        flow_depth = (flow_depth + flow_delta(raw)).max(0);
+
         let trimmed = raw.trim_start();
         if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        // Inside a flow collection: indentation is meaningless here, so do not
+        // treat this line as a section header or key.
+        if depth_at_line_start > 0 {
             continue;
         }
         let indent = indent_of(raw);
@@ -429,6 +460,36 @@ mod tests {
             .find(|i| i.message.contains("Command 'check' has no timeout"))
             .expect("command 'check' lacks a timeout");
         assert_eq!(timeout.line, Some(5));
+    }
+
+    #[test]
+    fn test_section_lookup_locates_block_key_with_inline_flow_value() {
+        // A block-mapping key whose value is a single-line flow mapping (braces
+        // open and close on the same line) still locates normally.
+        let content = "command:\n  a: {exec: echo, timeout: 1000}\n  b: {exec: x}\n";
+        assert_eq!(find_key_line_in_section(content, "command", "b"), Some(3));
+    }
+
+    #[test]
+    fn test_section_lookup_declines_inside_multiline_flow_mapping() {
+        // Regression (coderabbit): in a multi-line flow mapping, interior lines
+        // share indentation with real keys, so the locator must decline (None)
+        // rather than point at a node inside the flow value.
+        let content =
+            "command: {\n  holder: {\n  exec: echo,\n  timeout: 1000},\n  check: {exec: echo}\n}\n";
+        assert_eq!(find_key_line_in_section(content, "command", "exec"), None);
+        assert_eq!(find_key_line_in_section(content, "command", "check"), None);
+    }
+
+    #[test]
+    fn test_section_lookup_resumes_after_flow_value_closes() {
+        // After a multi-line flow value closes, block-key matching resumes.
+        let content =
+            "command:\n  holder: {exec: echo,\n    timeout: 1000}\n  check:\n    exec: x\n";
+        assert_eq!(
+            find_key_line_in_section(content, "command", "check"),
+            Some(4)
+        );
     }
 
     #[test]
