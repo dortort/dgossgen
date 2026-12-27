@@ -37,14 +37,20 @@ pub struct LintIssue {
 /// True if `trimmed` (a line with leading whitespace already removed) opens the
 /// mapping key `key`, i.e. it is `key:`, tolerating single- or double-quoted
 /// keys as goss/YAML may emit them. The character after the key name must be a
-/// colon, so `comm` does not match `command:` and `exec` does not match a
-/// sibling `execute:`.
+/// YAML mapping-value indicator — a colon that ends the line or is followed by
+/// whitespace — so `comm` does not match `command:`, `exec` does not match a
+/// sibling `execute:`, and (crucially) a colon that is part of a longer plain
+/// key does not match a prefix of it: `check` must not match `check:verbose:`.
 fn line_opens_key(trimmed: &str, key: &str) -> bool {
     let rest = trimmed
         .strip_prefix(key)
         .or_else(|| trimmed.strip_prefix(&format!("\"{key}\"")))
         .or_else(|| trimmed.strip_prefix(&format!("'{key}'")));
-    matches!(rest, Some(after) if after.trim_start().starts_with(':'))
+    match rest.and_then(|after| after.strip_prefix(':')) {
+        // `key:` at end of line, or `key: value` / `key:\tvalue`.
+        Some(after_colon) => after_colon.is_empty() || after_colon.starts_with([' ', '\t']),
+        None => false,
+    }
 }
 
 /// Leading-space count of `raw` (YAML indentation is spaces, never tabs).
@@ -385,6 +391,44 @@ mod tests {
         assert_eq!(find_top_level_key_line(content, "comm"), None);
         // A child spec field at a deeper indent is not a resource key.
         assert_eq!(find_key_line_in_section(content, "command", "exec"), None);
+    }
+
+    #[test]
+    fn test_line_opens_key_requires_mapping_delimiter_not_plain_key_colon() {
+        // A colon inside a longer plain key is not a mapping delimiter: `check`
+        // must not open on `check:verbose:`.
+        assert!(line_opens_key("check:", "check"));
+        assert!(line_opens_key("check: {exec: echo}", "check"));
+        assert!(!line_opens_key("check:verbose:", "check"));
+        assert!(!line_opens_key("check:verbose: {}", "check"));
+        // The full colon-bearing key still matches itself.
+        assert!(line_opens_key("check:verbose:", "check:verbose"));
+        // Tab after the colon is also a delimiter.
+        assert!(line_opens_key("a:\tx", "a"));
+    }
+
+    #[test]
+    fn test_section_lookup_skips_same_prefixed_plain_key() {
+        // Regression (codex/coderabbit P2): a sibling whose name begins with the
+        // target name plus a colon must not steal the location.
+        let content = "command:\n  check:verbose:\n    exec: echo\n    timeout: 10000\n  check:\n    exec: echo\n";
+        assert_eq!(
+            find_key_line_in_section(content, "command", "check"),
+            Some(5)
+        );
+    }
+
+    #[test]
+    fn test_timeout_finding_skips_colon_bearing_sibling() {
+        // End-to-end: the finding for `check` (no timeout, line 5) is not
+        // mislocated to the timeout-bearing `check:verbose` entry (line 2).
+        let yaml = "command:\n  check:verbose:\n    exec: echo\n    timeout: 10000\n  check:\n    exec: echo\n";
+        let issues = issues_for(yaml);
+        let timeout = issues
+            .iter()
+            .find(|i| i.message.contains("Command 'check' has no timeout"))
+            .expect("command 'check' lacks a timeout");
+        assert_eq!(timeout.line, Some(5));
     }
 
     #[test]
