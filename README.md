@@ -157,13 +157,15 @@ Checks for:
   - Commands without timeouts
 ```
 
-Each finding carries a severity, the line of the offending key, and a
-concrete remediation. Exit code `2` signals findings (`0` when clean), so CI
-can gate on it.
+Each finding carries a severity, a concrete remediation, and — when it can be
+located — the line of the offending key. Exit code `2` signals findings (`0`
+when clean), so CI can gate on it.
 
 Use `--format json` for machine-readable output: a JSON array (and nothing
-else) on stdout, one object per finding with `file`, `line`, `severity`,
-`message`, and `suggestion`, suitable for turning into CI annotations.
+else) on stdout, suitable for turning into CI annotations. Each object carries
+`file`, `severity`, `message`, and `suggestion`; `line` is **optional** —
+present when the offending key could be located, and omitted otherwise (e.g.
+an invalid-YAML finding), so consumers must not assume every finding has it.
 
 ```sh
 dgossgen lint goss.yml --format json
