@@ -34,24 +34,65 @@ pub struct LintIssue {
     pub suggestion: String,
 }
 
-/// Locate the 1-based line of a mapping key by a simple scan, so a lint finding
-/// can point the user (and CI annotations) at the offending line. Matches a
-/// line whose trimmed text begins with `key:`, tolerating single- or
-/// double-quoted keys as goss/YAML may emit them. Returns the first match;
-/// `None` if the key is not found literally (e.g. it only appears via a YAML
-/// anchor), which the caller records as a line-less finding rather than
-/// guessing.
-fn find_key_line(content: &str, key: &str) -> Option<usize> {
+/// True if `trimmed` (a line with leading whitespace already removed) opens the
+/// mapping key `key`, i.e. it is `key:`, tolerating single- or double-quoted
+/// keys as goss/YAML may emit them. The character after the key name must be a
+/// colon, so `comm` does not match `command:` and `exec` does not match a
+/// sibling `execute:`.
+fn line_opens_key(trimmed: &str, key: &str) -> bool {
+    let rest = trimmed
+        .strip_prefix(key)
+        .or_else(|| trimmed.strip_prefix(&format!("\"{key}\"")))
+        .or_else(|| trimmed.strip_prefix(&format!("'{key}'")));
+    matches!(rest, Some(after) if after.trim_start().starts_with(':'))
+}
+
+/// Leading-space count of `raw` (YAML indentation is spaces, never tabs).
+fn indent_of(raw: &str) -> usize {
+    raw.len() - raw.trim_start().len()
+}
+
+/// Locate the 1-based line of a top-level mapping key (indentation zero), so a
+/// section-level finding such as the process-count rule can point at the
+/// section header. `None` if the key never appears literally at top level.
+fn find_top_level_key_line(content: &str, key: &str) -> Option<usize> {
+    content.lines().enumerate().find_map(|(idx, raw)| {
+        let trimmed = raw.trim_start();
+        (indent_of(raw) == 0 && line_opens_key(trimmed, key)).then_some(idx + 1)
+    })
+}
+
+/// Locate the 1-based line of `key` *within* the top-level `section` block, so
+/// a finding points at the offending assertion rather than a same-named key in
+/// another section (e.g. `command.nginx` vs `process.nginx`). Only keys at the
+/// first indentation level under the section header match, so a child key such
+/// as `exec:` cannot be mistaken for a resource key. Returns the first match
+/// inside the section; `None` if the section or key is absent, or the key is
+/// present only via a YAML anchor (so it has no literal line), in which case
+/// the caller records a line-less finding rather than guessing.
+fn find_key_line_in_section(content: &str, section: &str, key: &str) -> Option<usize> {
+    let mut in_section = false;
+    let mut key_indent: Option<usize> = None;
     for (idx, raw) in content.lines().enumerate() {
         let trimmed = raw.trim_start();
-        let rest = trimmed
-            .strip_prefix(key)
-            .or_else(|| trimmed.strip_prefix(&format!("\"{key}\"")))
-            .or_else(|| trimmed.strip_prefix(&format!("'{key}'")));
-        if let Some(after) = rest {
-            if after.trim_start().starts_with(':') {
-                return Some(idx + 1);
-            }
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let indent = indent_of(raw);
+        if indent == 0 {
+            // A new top-level key starts (or restarts) section tracking.
+            in_section = line_opens_key(trimmed, section);
+            key_indent = None;
+            continue;
+        }
+        if !in_section {
+            continue;
+        }
+        // The first indented line fixes the depth of resource keys; match only
+        // at that depth so nested spec fields are never mistaken for keys.
+        let depth = *key_indent.get_or_insert(indent);
+        if indent == depth && line_opens_key(trimmed, key) {
+            return Some(idx + 1);
         }
     }
     None
@@ -91,7 +132,7 @@ pub fn lint_goss_content(content: &str, filename: &str, issues: &mut Vec<LintIss
                     {
                         issues.push(LintIssue {
                             file: filename.to_string(),
-                            line: find_key_line(content, path),
+                            line: find_key_line_in_section(content, "file", path),
                             severity: Severity::Warning,
                             message: format!(
                                 "File assertion on ephemeral path '{}' may be flaky",
@@ -110,7 +151,7 @@ pub fn lint_goss_content(content: &str, filename: &str, issues: &mut Vec<LintIss
                 if proc_map.len() > 3 {
                     issues.push(LintIssue {
                         file: filename.to_string(),
-                        line: find_key_line(content, "process"),
+                        line: find_top_level_key_line(content, "process"),
                         severity: Severity::Warning,
                         message: "Many process assertions (>3) increase flake risk".to_string(),
                         suggestion: "keep only the primary process, or regenerate with `--profile minimal` to drop low-confidence process checks".to_string(),
@@ -129,7 +170,7 @@ pub fn lint_goss_content(content: &str, filename: &str, issues: &mut Vec<LintIss
                         if timeout.is_none() || timeout == Some(0) {
                             issues.push(LintIssue {
                                 file: filename.to_string(),
-                                line: find_key_line(content, key),
+                                line: find_key_line_in_section(content, "command", key),
                                 severity: Severity::Warning,
                                 message: format!("Command '{}' has no timeout (may hang)", key),
                                 suggestion: "add `timeout: 10000` (milliseconds) to this command"
@@ -327,15 +368,49 @@ mod tests {
     }
 
     #[test]
-    fn test_find_key_line_matches_quoted_keys_and_misses_absent() {
+    fn test_section_lookup_matches_quoted_keys_and_misses_absent() {
         let content = "command:\n  \"quoted\":\n    exec: x\n  'single':\n    exec: y\n";
-        assert_eq!(find_key_line(content, "command"), Some(1));
-        assert_eq!(find_key_line(content, "quoted"), Some(2));
-        assert_eq!(find_key_line(content, "single"), Some(4));
+        assert_eq!(find_top_level_key_line(content, "command"), Some(1));
+        assert_eq!(
+            find_key_line_in_section(content, "command", "quoted"),
+            Some(2)
+        );
+        assert_eq!(
+            find_key_line_in_section(content, "command", "single"),
+            Some(4)
+        );
         // A key that never appears literally yields no line rather than a guess.
-        assert_eq!(find_key_line(content, "absent"), None);
+        assert_eq!(find_key_line_in_section(content, "command", "absent"), None);
         // A prefix of a real key must not match (`comm` is not `command`).
-        assert_eq!(find_key_line(content, "comm"), None);
+        assert_eq!(find_top_level_key_line(content, "comm"), None);
+        // A child spec field at a deeper indent is not a resource key.
+        assert_eq!(find_key_line_in_section(content, "command", "exec"), None);
+    }
+
+    #[test]
+    fn test_section_lookup_scopes_same_named_keys_to_their_section() {
+        // Regression (codex P2): the same key name in two sections must resolve
+        // to the key in the requested section, not the first in the document.
+        let content = "process:\n  nginx: {}\ncommand:\n  nginx:\n    exec: nginx -v\n";
+        assert_eq!(
+            find_key_line_in_section(content, "command", "nginx"),
+            Some(4)
+        );
+        assert_eq!(find_key_line_in_section(content, "file", "nginx"), None);
+        assert_eq!(find_top_level_key_line(content, "process"), Some(1));
+    }
+
+    #[test]
+    fn test_timeout_finding_points_at_command_not_same_named_process() {
+        // End-to-end through the rule: a command sharing a name with a process
+        // assertion reports the command's line (4), not the process's (2).
+        let yaml = "process:\n  nginx: {}\ncommand:\n  nginx:\n    exec: nginx -v\n";
+        let issues = issues_for(yaml);
+        let timeout = issues
+            .iter()
+            .find(|i| i.message.contains("has no timeout"))
+            .expect("command 'nginx' lacks a timeout");
+        assert_eq!(timeout.line, Some(4));
     }
 
     #[test]
