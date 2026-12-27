@@ -148,13 +148,25 @@ dgossgen explain [OPTIONS]
 Validates existing goss YAML files and detects likely flaky patterns.
 
 ```sh
-dgossgen lint [FILE] [--wait-file <PATH>]
+dgossgen lint [FILE] [--wait-file <PATH>] [--format <human|json>]
 
 Checks for:
   - Invalid YAML syntax
   - Assertions on ephemeral paths (/tmp/, /var/cache/, /proc/)
   - Excessive process assertions (>3 increases flake risk)
   - Commands without timeouts
+```
+
+Each finding carries a severity, the line of the offending key, and a
+concrete remediation. Exit code `2` signals findings (`0` when clean), so CI
+can gate on it.
+
+Use `--format json` for machine-readable output: a JSON array (and nothing
+else) on stdout, one object per finding with `file`, `line`, `severity`,
+`message`, and `suggestion`, suitable for turning into CI annotations.
+
+```sh
+dgossgen lint goss.yml --format json
 ```
 
 ## Profiles

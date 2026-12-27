@@ -132,7 +132,8 @@ pub fn lint_goss_content(content: &str, filename: &str, issues: &mut Vec<LintIss
                                 line: find_key_line(content, key),
                                 severity: Severity::Warning,
                                 message: format!("Command '{}' has no timeout (may hang)", key),
-                                suggestion: "add `timeout: 10000` (milliseconds) to this command".to_string(),
+                                suggestion: "add `timeout: 10000` (milliseconds) to this command"
+                                    .to_string(),
                             });
                         }
                     }

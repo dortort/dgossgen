@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::{Context, Result};
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use console::style;
 
 use dgossgen::cli::{explain, lint, output};
@@ -75,7 +75,21 @@ enum Commands {
         /// Path to goss_wait.yml to lint (optional)
         #[arg(long)]
         wait_file: Option<PathBuf>,
+
+        /// Output format. `human` prints colored diagnostics; `json` prints a
+        /// machine-readable array of findings on stdout for CI annotations.
+        #[arg(long, value_enum, default_value_t = LintFormat::Human)]
+        format: LintFormat,
     },
+}
+
+/// Rendering mode for `lint` output.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
+enum LintFormat {
+    /// Human-readable, colored diagnostics with remediation guidance.
+    Human,
+    /// A JSON array of findings on stdout (nothing else), for CI tooling.
+    Json,
 }
 
 #[derive(Parser)]
@@ -174,7 +188,11 @@ fn run(cli: Cli) -> Result<ExitCode> {
             allow_network,
         } => cmd_probe(common, runtime, run_args, unsafe_run_arg, allow_network),
         Commands::Explain { common } => cmd_explain(common),
-        Commands::Lint { file, wait_file } => cmd_lint(file, wait_file),
+        Commands::Lint {
+            file,
+            wait_file,
+            format,
+        } => cmd_lint(file, wait_file, format),
     }
 }
 
@@ -503,8 +521,13 @@ fn cmd_explain(common: CommonArgs) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn cmd_lint(file: PathBuf, wait_file: Option<PathBuf>) -> Result<ExitCode> {
-    println!("{}", style("=== dgossgen lint ===").bold().cyan());
+fn cmd_lint(file: PathBuf, wait_file: Option<PathBuf>, format: LintFormat) -> Result<ExitCode> {
+    // In JSON mode stdout must carry nothing but the findings array, so the
+    // decorative header is suppressed (any human-facing chrome would go to
+    // stderr).
+    if format == LintFormat::Human {
+        println!("{}", style("=== dgossgen lint ===").bold().cyan());
+    }
 
     let mut issues: Vec<lint::LintIssue> = Vec::new();
 
@@ -537,23 +560,54 @@ fn cmd_lint(file: PathBuf, wait_file: Option<PathBuf>) -> Result<ExitCode> {
         }
     }
 
+    match format {
+        LintFormat::Json => render_lint_json(&issues),
+        LintFormat::Human => render_lint_human(&issues),
+    }
+}
+
+/// Emit findings as a JSON array on stdout (and nothing else), so CI can turn
+/// them into annotations. An empty suite prints `[]`. Exit 2 iff any finding
+/// exists, matching human mode.
+fn render_lint_json(issues: &[lint::LintIssue]) -> Result<ExitCode> {
+    let json = serde_json::to_string_pretty(issues).context("serializing lint findings to JSON")?;
+    println!("{}", json);
+    Ok(lint_exit_code(issues))
+}
+
+/// Emit colored, human-readable diagnostics: each finding names its file and
+/// line, then a `fix:` line with the concrete remediation.
+fn render_lint_human(issues: &[lint::LintIssue]) -> Result<ExitCode> {
     if issues.is_empty() {
         println!("{}", style("No issues found.").green());
-        Ok(ExitCode::SUCCESS)
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    for issue in issues {
+        let label = match issue.severity {
+            lint::Severity::Error => style(format!("{}:", issue.severity.as_str())).red(),
+            lint::Severity::Warning => style(format!("{}:", issue.severity.as_str())).yellow(),
+        };
+        let location = match issue.line {
+            Some(line) => format!("{}:{}", issue.file, line),
+            None => issue.file.clone(),
+        };
+        println!("{} [{}] {}", label, location, issue.message);
+        println!("    {} {}", style("fix:").green(), issue.suggestion);
+    }
+    println!(
+        "\n{} issue(s) found.",
+        style(issues.len().to_string()).yellow().bold()
+    );
+    Ok(ExitCode::from(2))
+}
+
+/// Exit 2 when any finding exists, else success — the signal CI gates on.
+fn lint_exit_code(issues: &[lint::LintIssue]) -> ExitCode {
+    if issues.is_empty() {
+        ExitCode::SUCCESS
     } else {
-        for issue in &issues {
-            println!(
-                "{} [{}] {}",
-                style("warning:").yellow(),
-                issue.file,
-                issue.message
-            );
-        }
-        println!(
-            "\n{} issue(s) found.",
-            style(issues.len().to_string()).yellow().bold()
-        );
-        Ok(ExitCode::from(2))
+        ExitCode::from(2)
     }
 }
 
