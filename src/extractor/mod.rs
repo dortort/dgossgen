@@ -964,13 +964,50 @@ CMD ["node", "server.js"]
 
     #[test]
     fn test_escaped_dollar_in_unresolved_arg_never_leaks_marker() {
-        let content = "FROM alpine\nENV T=$MISSING\nUSER ${T:-\\$x}\nVOLUME /data/${T:-\\$y}\n";
+        // `T` is set-but-empty (tainted). The plain `-` default fires only when a
+        // name is *unset*, so these references stay unresolved and verbatim — the
+        // path that must render the escaped `$` marker back to a literal `$`.
+        let content = "FROM alpine\nENV T=$MISSING\nUSER ${T-\\$x}\nVOLUME /data/${T-\\$y}\n";
         let df = parse_dockerfile_content(content).unwrap();
         let contract = extract_contract(&df, None, &[], &PolicyConfig::default());
 
-        assert_eq!(contract.user, Some("${T:-$x}".to_string()));
-        assert_eq!(contract.volumes, vec!["/data/${T:-$y}".to_string()]);
+        assert_eq!(contract.user, Some("${T-$x}".to_string()));
+        assert_eq!(contract.volumes, vec!["/data/${T-$y}".to_string()]);
         assert!(!format!("{contract:?}").contains(crate::parser::ESCAPED_DOLLAR));
+    }
+
+    #[test]
+    fn test_set_but_empty_env_colon_default_produces_assertion() {
+        // `DIR` is set-but-empty (its source `$MISSING` is absent, which Docker
+        // expands to ""), so `${DIR:-/srv/app}` resolves to the author's fallback
+        // and a real WORKDIR directory assertion is generated rather than dropped.
+        let content = "FROM alpine\nENV DIR=$MISSING\nWORKDIR ${DIR:-/srv/app}\n";
+        let df = parse_dockerfile_content(content).unwrap();
+        let contract = extract_contract(&df, None, &[], &PolicyConfig::default());
+
+        assert_eq!(contract.workdir, Some("/srv/app".to_string()));
+        assert!(
+            contract.assertions.iter().any(|a| matches!(
+                &a.kind,
+                AssertionKind::FileExists { path, filetype: Some(FileType::Directory), .. }
+                    if path == "/srv/app"
+            )),
+            "expected a directory assertion for the resolved fallback, got: {:?}",
+            contract.assertions
+        );
+        // The companion plain-`-` form on the same variable stays conservative.
+        let content = "FROM alpine\nENV DIR=$MISSING\nWORKDIR ${DIR-/srv/app}\n";
+        let df = parse_dockerfile_content(content).unwrap();
+        let contract = extract_contract(&df, None, &[], &PolicyConfig::default());
+        assert_eq!(contract.workdir, None);
+        assert!(
+            contract
+                .warnings
+                .iter()
+                .any(|w| w.contains("unresolved variable")),
+            "expected an unresolved-variable warning, got: {:?}",
+            contract.warnings
+        );
     }
 
     #[test]
