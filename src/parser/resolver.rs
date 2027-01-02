@@ -392,22 +392,32 @@ impl VariableResolver {
 
                 if let Some(end_idx) = close_idx {
                     let var_expr = &input[expr_start..end_idx];
-                    // Split a `${VAR:-word}` / `${VAR-word}` into the name, the
-                    // default word, and which operator separated them. The colon
-                    // form (`:-`) fires when the variable is unset *or* empty; the
-                    // plain form (`-`) fires only when the name is unset. That
-                    // distinction matters for a variable known to be empty.
+                    // Parse `${NAME}` / `${NAME-word}` / `${NAME:-word}`: the name
+                    // is the leading identifier run, then the modifier that follows
+                    // it. Only the `-` and `:-` default-value operators are
+                    // modelled; the colon form (`:-`) fires when the variable is
+                    // unset *or* empty, the plain form (`-`) only when it is unset.
                     //
-                    // The modifier starts at the *first* `-`, so a default word
-                    // that itself contains `:-` (e.g. `${VAR-a:-b}`, default
-                    // `a:-b`) is not mis-split; the operator is the colon form only
-                    // when that first `-` is immediately preceded by a `:`.
-                    let (var_name, default, colon) = match var_expr.find('-') {
-                        Some(dash) if dash > 0 && var_expr.as_bytes()[dash - 1] == b':' => {
-                            (&var_expr[..dash - 1], Some(&var_expr[dash + 1..]), true)
-                        }
-                        Some(dash) => (&var_expr[..dash], Some(&var_expr[dash + 1..]), false),
-                        None => (var_expr, None, false),
+                    // Keying on the modifier right after the name (rather than on
+                    // the first `-` anywhere) matters twice: a default word that
+                    // itself contains `-`/`:-` (e.g. `${VAR-a:-b}`) is not mis-split,
+                    // and any *other* BuildKit operator (`:+`, `+`, `:?`, `?`, `#`,
+                    // `%`, `/`, ...) is left for the conservative unresolved path
+                    // below instead of being mis-parsed into a wrong concrete value.
+                    let name_len = var_expr
+                        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                        .unwrap_or(var_expr.len());
+                    let rest = &var_expr[name_len..];
+                    let (var_name, default, colon) = if let Some(def) = rest.strip_prefix(":-") {
+                        (&var_expr[..name_len], Some(def), true)
+                    } else if let Some(def) = rest.strip_prefix('-') {
+                        (&var_expr[..name_len], Some(def), false)
+                    } else {
+                        // Bare `${NAME}` (rest empty) or an operator we do not model
+                        // (rest begins with `:+`, `?`, ...). Keep the whole
+                        // expression as the name so it misses lookup and drops
+                        // unresolved rather than resolving to a mis-parsed value.
+                        (var_expr, None, false)
                     };
 
                     if let Some((val, val_secret)) = self.lookup(var_name, global_scope) {
@@ -1094,13 +1104,36 @@ mod tests {
 
     #[test]
     fn test_default_word_containing_colon_dash_is_not_mis_split() {
-        // The modifier starts at the first `-`, so `${VAR-a:-b}` is a plain `-`
-        // default whose word is `a:-b` — the inner `:-` must not be treated as the
-        // operator. For an unset VAR the whole word is the result.
+        // The modifier is read right after the name, so `${VAR-a:-b}` is a plain
+        // `-` default whose word is `a:-b` — the inner `:-` must not be treated as
+        // the operator. For an unset VAR the whole word is the result.
         let resolver = VariableResolver::new();
         assert_eq!(resolver.resolve("${VAR-a:-b}"), "a:-b");
-        // And the colon form is still recognised when the first `-` follows a `:`.
+        // And the colon form is still recognised when the `-` follows a `:`.
         assert_eq!(resolver.resolve("${VAR:-a-b}"), "a-b");
+    }
+
+    #[test]
+    fn test_unmodelled_operators_stay_unresolved() {
+        // Only `-`/`:-` are modelled. Other BuildKit operators (`:+`, `+`, `:?`,
+        // `?`, ...) must not be mis-parsed into a concrete value — especially when
+        // their operand contains a `-` — or they would emit a wrong assertion.
+        // They stay unresolved (dropped conservatively) whether or not the name is
+        // bound.
+        let mut resolver = VariableResolver::new();
+        resolver.set_var("VAR", "x", false);
+        for input in [
+            "/srv/${VAR:+a-b}",
+            "/srv/${VAR+a-b}",
+            "/srv/${VAR:?err-msg}",
+            "/srv/${VAR:+plain}",
+            "/srv/${UNSET:+a-b}",
+            "/srv/${DEBUG:+--verbose-mode}",
+        ] {
+            let resolved = resolver.resolve_checked(input);
+            assert!(resolved.unresolved, "{input} should stay unresolved");
+            assert_eq!(resolved.value, input, "{input} should be left verbatim");
+        }
     }
 
     #[test]
