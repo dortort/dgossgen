@@ -977,11 +977,11 @@ CMD ["node", "server.js"]
     }
 
     #[test]
-    fn test_set_but_empty_env_colon_default_produces_assertion() {
-        // `DIR` is set-but-empty (its source `$MISSING` is absent, which Docker
-        // expands to ""), so `${DIR:-/srv/app}` resolves to the author's fallback
-        // and a real WORKDIR directory assertion is generated rather than dropped.
-        let content = "FROM alpine\nENV DIR=$MISSING\nWORKDIR ${DIR:-/srv/app}\n";
+    fn test_known_empty_env_colon_default_produces_assertion() {
+        // `DIR` is set to the empty string (`ENV DIR=`), so `${DIR:-/srv/app}`
+        // resolves to the author's fallback and a real WORKDIR directory assertion
+        // is generated rather than dropped.
+        let content = "FROM alpine\nENV DIR=\nWORKDIR ${DIR:-/srv/app}\n";
         let df = parse_dockerfile_content(content).unwrap();
         let contract = extract_contract(&df, None, &[], &PolicyConfig::default());
 
@@ -995,11 +995,43 @@ CMD ["node", "server.js"]
             "expected a directory assertion for the resolved fallback, got: {:?}",
             contract.assertions
         );
-        // The companion plain-`-` form on the same variable stays conservative.
-        let content = "FROM alpine\nENV DIR=$MISSING\nWORKDIR ${DIR-/srv/app}\n";
+    }
+
+    #[test]
+    fn test_known_empty_env_colon_default_flows_into_expose() {
+        // The resolved `:-` fallback must reach other consumers, not just WORKDIR.
+        // `PORT` is set-but-empty, so `${PORT:-8080}` resolves to 8080 and a port
+        // assertion is generated.
+        let content = "FROM alpine\nENV PORT=\nEXPOSE ${PORT:-8080}\n";
         let df = parse_dockerfile_content(content).unwrap();
         let contract = extract_contract(&df, None, &[], &PolicyConfig::default());
+
+        assert!(
+            contract.exposed_ports.iter().any(|p| p.port == 8080),
+            "expected port 8080 from the resolved fallback, got: {:?}",
+            contract.exposed_ports
+        );
+    }
+
+    #[test]
+    fn test_tainted_env_with_literal_prefix_colon_default_stays_unresolved() {
+        // `ENV DIR=/actual$MISSING` is *not* empty when `MISSING` is absent —
+        // Docker sets `DIR=/actual`. dgossgen cannot know the value, so
+        // `${DIR:-/fallback}` must NOT resolve to the fallback (which would assert
+        // the wrong path); it stays unresolved and the WORKDIR is dropped.
+        let content = "FROM alpine\nENV DIR=/actual$MISSING\nWORKDIR ${DIR:-/fallback}\n";
+        let df = parse_dockerfile_content(content).unwrap();
+        let contract = extract_contract(&df, None, &[], &PolicyConfig::default());
+
         assert_eq!(contract.workdir, None);
+        assert!(
+            !contract.assertions.iter().any(|a| matches!(
+                &a.kind,
+                AssertionKind::FileExists { path, .. } if path == "/fallback"
+            )),
+            "must not assert the fallback path for a non-empty tainted value: {:?}",
+            contract.assertions
+        );
         assert!(
             contract
                 .warnings
