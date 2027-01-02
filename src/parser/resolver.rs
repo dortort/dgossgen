@@ -139,10 +139,9 @@ pub struct VariableResolver {
     vars: HashMap<String, String>,
     /// Names locked by a build-arg or ENV, outranking an ARG default (a re-declared one may win).
     locked: HashSet<String>,
-    /// Names set to an unknown-but-possibly-empty value (e.g. `ENV DIR=$MISSING`,
-    /// which Docker expands to `""` when the source is absent). A reference to one
-    /// stays unresolved except `${NAME:-word}`, whose colon default fires on an
-    /// empty value and so resolves to `word`.
+    /// Names set to an unknown value (e.g. `ENV DIR=$MISSING`). The value may be
+    /// empty or non-empty (a base-image `$JAVA_HOME`, a literal prefix), so no
+    /// expansion form is safe; every reference resolves unresolved, no defaults.
     tainted: HashSet<String>,
     /// Names whose value came from a secret-named build-arg, directly or via another binding.
     secret: HashSet<String>,
@@ -333,9 +332,7 @@ impl VariableResolver {
         self.vars.remove(key);
     }
 
-    /// Mark a var set-but-unknown (unresolvable ENV), locking the name. References
-    /// stay unresolved except `${NAME:-word}`, whose colon default applies to the
-    /// empty value Docker would have produced.
+    /// Mark a var set-but-unknown (unresolvable ENV); locks the name but resolves unresolved.
     pub fn taint(&mut self, key: &str) {
         self.vars.remove(key);
         self.secret.remove(key);
@@ -397,44 +394,55 @@ impl VariableResolver {
                     let var_expr = &input[expr_start..end_idx];
                     // Split a `${VAR:-word}` / `${VAR-word}` into the name, the
                     // default word, and which operator separated them. The colon
-                    // form (`:-`) also fires when the variable is set but empty;
-                    // the plain form (`-`) fires only when the name is unset. That
-                    // distinction matters for a set-but-empty (tainted) variable.
-                    let (var_name, default, colon) = if let Some(sep) = var_expr.find(":-") {
-                        (&var_expr[..sep], Some(&var_expr[sep + 2..]), true)
-                    } else if let Some(sep) = var_expr.find('-') {
-                        (&var_expr[..sep], Some(&var_expr[sep + 1..]), false)
-                    } else {
-                        (var_expr, None, false)
+                    // form (`:-`) fires when the variable is unset *or* empty; the
+                    // plain form (`-`) fires only when the name is unset. That
+                    // distinction matters for a variable known to be empty.
+                    //
+                    // The modifier starts at the *first* `-`, so a default word
+                    // that itself contains `:-` (e.g. `${VAR-a:-b}`, default
+                    // `a:-b`) is not mis-split; the operator is the colon form only
+                    // when that first `-` is immediately preceded by a `:`.
+                    let (var_name, default, colon) = match var_expr.find('-') {
+                        Some(dash) if dash > 0 && var_expr.as_bytes()[dash - 1] == b':' => {
+                            (&var_expr[..dash - 1], Some(&var_expr[dash + 1..]), true)
+                        }
+                        Some(dash) => (&var_expr[..dash], Some(&var_expr[dash + 1..]), false),
+                        None => (var_expr, None, false),
                     };
 
                     if let Some((val, val_secret)) = self.lookup(var_name, global_scope) {
-                        result.push_str(val);
-                        secret |= val_secret;
-                    } else if self.tainted.contains(var_name) {
-                        // The name is *set* but to a value dgossgen cannot know
-                        // (e.g. `ENV DIR=$MISSING`, which Docker expands to the
-                        // empty string when MISSING is absent from the build). For
-                        // such a set-but-empty variable only the colon default
-                        // (`:-`) applies — it fires on an empty value — so the
-                        // author-written fallback is the faithful expansion. A
-                        // plain `-` default fires only when the name is *unset*,
-                        // and a bare reference expands to the empty string; both
-                        // would yield an empty string, which we decline to assert,
-                        // so they stay unresolved (dropped conservatively
-                        // downstream).
+                        // The name is bound to a value dgossgen knows. When that
+                        // value is the empty string the colon default (`:-`) fires,
+                        // yielding the author-written fallback — this is the
+                        // set-but-empty case (e.g. `ENV DIR=` then
+                        // `${DIR:-/fallback}`). A plain `-` default and a bare
+                        // reference keep the empty value, matching Docker, since `-`
+                        // only fires when the name is *unset*.
                         match default {
-                            Some(def) if colon => {
+                            Some(def) if colon && val.is_empty() => {
                                 let resolved_def = self.resolve_checked_inner(def, global_scope);
                                 result.push_str(&resolved_def.value);
                                 unresolved |= resolved_def.unresolved;
                                 secret |= resolved_def.secret;
                             }
                             _ => {
-                                result.push_str(&input[idx..end_idx + 1]);
-                                unresolved = true;
+                                result.push_str(val);
+                                secret |= val_secret;
                             }
                         }
+                    } else if self.tainted.contains(var_name) {
+                        // The name is *set* but to a value dgossgen cannot
+                        // determine and that need not be empty: `ENV DIR=$MISSING`
+                        // is `""` only when `MISSING` is absent, but
+                        // `ENV DIR=/opt$MISSING` is `/opt...` and `ENV DIR=$JAVA_HOME`
+                        // inherits a non-empty value from the base image the
+                        // resolver cannot see. Because the value might be empty or
+                        // non-empty, no expansion form — bare, `-` or `:-` — is
+                        // safe, so every reference stays unresolved and is dropped
+                        // conservatively downstream rather than risk a wrong
+                        // assertion.
+                        result.push_str(&input[idx..end_idx + 1]);
+                        unresolved = true;
                     } else if let Some(def) = default {
                         // An entirely unset name: both `-` and `:-` fall through to
                         // the default. Resolve it recursively so nested `$OTHER`
@@ -1052,42 +1060,85 @@ mod tests {
     }
 
     #[test]
-    fn test_tainted_var_colon_default_applies_but_bare_and_dash_stay_unresolved() {
+    fn test_tainted_var_all_forms_stay_unresolved() {
         let mut resolver = VariableResolver::new();
         resolver.taint("DIR");
-        // A set-but-empty var is the empty string in Docker, so the colon default
-        // (`:-`, which fires on an empty value) resolves to the author's fallback.
-        let colon = resolver.resolve_checked("/srv/${DIR:-fallback}");
-        assert_eq!(colon.value, "/srv/fallback");
-        assert!(!colon.unresolved);
-        // A bare reference and the plain `-` default would both expand to an empty
-        // string (the `-` default fires only when the name is *unset*); dgossgen
-        // declines to assert an empty value, so these stay unresolved.
+        // A tainted variable is set but to a value dgossgen cannot determine, and
+        // that value need not be empty (e.g. `ENV DIR=/opt$MISSING` or an inherited
+        // base-image `$JAVA_HOME`). So no expansion form is safe: bare, `-` and
+        // `:-` all stay unresolved and are dropped conservatively downstream.
         assert!(resolver.resolve_checked("$DIR").unresolved);
         assert!(resolver.resolve_checked("/srv/${DIR}").unresolved);
         assert!(resolver.resolve_checked("/srv/${DIR-fallback}").unresolved);
-        // A later resolvable binding clears the taint and wins over any default.
+        assert!(resolver.resolve_checked("/srv/${DIR:-fallback}").unresolved);
+        // A later resolvable binding clears the taint and wins over either default
+        // form (lookup precedes the default check regardless of operator).
         resolver.set_var("DIR", "real", false);
-        let resolved = resolver.resolve_checked("/srv/${DIR:-fallback}");
-        assert_eq!(resolved.value, "/srv/real");
-        assert!(!resolved.unresolved);
+        assert_eq!(resolver.resolve("/srv/${DIR:-fallback}"), "/srv/real");
+        assert_eq!(resolver.resolve("/srv/${DIR-fallback}"), "/srv/real");
     }
 
     #[test]
-    fn test_tainted_var_colon_default_expands_nested_reference() {
+    fn test_known_empty_var_colon_default_renders_escaped_dollar_marker() {
+        // The resolved-default path runs the default through resolve_checked_inner,
+        // a different marker-rendering mechanism than the verbatim copy. An escaped
+        // `$` in the fallback must still surface as a literal `$`, never the
+        // internal ESCAPED_DOLLAR marker.
         let mut resolver = VariableResolver::new();
-        resolver.set_var("BASE", "/opt", false);
-        resolver.taint("DIR");
-        // The colon default is itself resolved, so a nested `$BASE` expands.
-        let resolved = resolver.resolve_checked("${DIR:-$BASE/app}");
-        assert_eq!(resolved.value, "/opt/app");
+        resolver.set_var("DIR", "", false);
+        let resolved = resolver.resolve_checked(&process_word("${DIR:-\\$x}"));
+        assert_eq!(resolved.value, "$x");
+        assert!(!resolved.value.contains(super::ESCAPED_DOLLAR));
         assert!(!resolved.unresolved);
     }
 
     #[test]
-    fn test_tainted_var_colon_default_propagates_unresolved_and_secret() {
+    fn test_default_word_containing_colon_dash_is_not_mis_split() {
+        // The modifier starts at the first `-`, so `${VAR-a:-b}` is a plain `-`
+        // default whose word is `a:-b` — the inner `:-` must not be treated as the
+        // operator. For an unset VAR the whole word is the result.
+        let resolver = VariableResolver::new();
+        assert_eq!(resolver.resolve("${VAR-a:-b}"), "a:-b");
+        // And the colon form is still recognised when the first `-` follows a `:`.
+        assert_eq!(resolver.resolve("${VAR:-a-b}"), "a-b");
+    }
+
+    #[test]
+    fn test_known_empty_var_colon_default_applies_but_dash_keeps_empty() {
+        let mut resolver = VariableResolver::new();
+        // A variable *known* to be the empty string (e.g. `ENV DIR=`). The colon
+        // default (`:-`) fires on an empty value, while the plain `-` default and a
+        // bare reference keep the empty value — exactly Docker's expansion rules.
+        resolver.set_var("DIR", "", false);
+        let colon = resolver.resolve_checked("/srv/${DIR:-fallback}");
+        assert_eq!(colon.value, "/srv/fallback");
+        assert!(!colon.unresolved);
+
+        let dash = resolver.resolve_checked("/srv/${DIR-fallback}");
+        assert_eq!(dash.value, "/srv/");
+        assert!(!dash.unresolved);
+
+        let bare = resolver.resolve_checked("/srv/${DIR}");
+        assert_eq!(bare.value, "/srv/");
+        assert!(!bare.unresolved);
+
+        // An empty colon default on an empty value is the empty string, not unresolved.
+        let empty_default = resolver.resolve_checked("/srv/${DIR:-}");
+        assert_eq!(empty_default.value, "/srv/");
+        assert!(!empty_default.unresolved);
+
+        // A non-empty binding ignores both default forms.
+        resolver.set_var("DIR", "real", false);
+        assert_eq!(resolver.resolve("/srv/${DIR:-fallback}"), "/srv/real");
+    }
+
+    #[test]
+    fn test_known_empty_var_colon_default_expands_nested_and_propagates() {
         let mut resolver = resolver_with_secret_build_arg();
-        resolver.taint("DIR");
+        resolver.set_var("DIR", "", false);
+        resolver.set_var("BASE", "/opt", false);
+        // The colon default is resolved recursively, so a nested `$BASE` expands.
+        assert_eq!(resolver.resolve("${DIR:-$BASE/app}"), "/opt/app");
         // An unresolvable nested reference keeps the whole expansion unresolved.
         assert!(resolver.resolve_checked("${DIR:-$MISSING}").unresolved);
         // A secret nested reference taints the expansion as secret.
@@ -1098,9 +1149,9 @@ mod tests {
 
     #[test]
     fn test_unset_var_both_default_forms_apply() {
-        // A name that was never set at all (not even tainted): both `-` and `:-`
-        // fall through to the default, matching Docker's treatment of an unset
-        // variable. This guards against the tainted-path change leaking here.
+        // A name that was never set at all (neither bound nor tainted): both `-`
+        // and `:-` fall through to the default, matching Docker's treatment of an
+        // unset variable. This guards against the other branches leaking here.
         let resolver = VariableResolver::new();
         assert_eq!(resolver.resolve("${NOPE:-fallback}"), "fallback");
         assert_eq!(resolver.resolve("${NOPE-fallback}"), "fallback");
